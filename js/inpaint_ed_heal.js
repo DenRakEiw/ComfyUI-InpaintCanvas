@@ -259,30 +259,12 @@ export class HealPart {
      * box is written, inside the layer too; the work runs at the release (`patchRun`, `moveRun`).
      */
     patchPress(e, ix, iy) {
-        const move = this.tool === "contentmove", name = move ? "Content-aware move" : "Patch";
+        const move = this.tool === "contentmove";
         const mode = move ? (this.moveOpts && this.moveOpts.mode === "extend" ? "extend" : "move") : (this.patchOpts && this.patchOpts.mode === "destination" ? "destination" : "source");
-        const layer = this.activeLayer();
-        // the refusal and its kind (item 45): the layer's state plain, a missing model or a size red
-        let why = this.patchRefusal(layer, name), whyKind = "info", got = null;
-        if (!why && mode === "move" && !host.removeModel()) { why = "Content-aware move needs the LaMa model to fill the old place: download it in Settings › Helpers (in-app models), or set Mode to Extend."; whyKind = "warn"; }
-        if (!why) {
-            // the move takes the selection as the ants show it (alpha 128 and up) and lands it whole, its band blending the
-            // edge: a feathered tail taken at full strength erased and copied what was selected by a few per cent
-            try { got = this.patchExtent(name, move ? 128 : 1); } catch (err) { why = String((err && err.message) || err); whyKind = failKind(err); }
-            if (!why && !got) why = `Nothing is selected to ${move ? "move" : "patch"}.`;
-        }
-        if (why) { this.setStatus(why, whyKind); return; }
-        const E = got.E, ew = E[2] - E[0], eh = E[3] - E[1], span = Math.max(ew, eh);
-        if (mode === "move" && span > InpaintEditor.removeMaxHole) { this.setStatus(`Content-aware move fills up to ${InpaintEditor.removeMaxHole.toLocaleString()} px across where the selection was, and this one spans ${span.toLocaleString()} px: move it in parts, or use Extend.`, "warn"); return; }
-        const lim = [0, 0, this.width, this.height];
-        if (layer) {
-            const L = [layer.x, layer.y, layer.x + layer.w, layer.y + layer.h];
-            // written where the selection is: the spot (Source) or the old place (Move)
-            if ((mode === "source" || mode === "move") && (E[0] < L[0] || E[1] < L[1] || E[2] > L[2] || E[3] > L[3])) { this.setStatus(`The selection reaches past ${layer.name}: pick a layer that covers it, or the base.`); return; }
-            // written where it is dropped: inside the layer too
-            if (mode !== "source") { lim[0] = Math.max(0, L[0]); lim[1] = Math.max(0, L[1]); lim[2] = Math.min(this.width, L[2]); lim[3] = Math.min(this.height, L[3]); }
-        }
-        if (lim[2] - lim[0] < ew || lim[3] - lim[1] < eh) { this.setStatus(`The selection is larger than ${layer ? layer.name : "the picture"}: there is nowhere to ${move ? "move" : "copy"} it to.`, "warn"); return; }
+        const plan = this.patchPlan(move, mode);
+        if (plan.why) { this.setStatus(plan.why, plan.kind); return; }
+        const { layer, E, lim } = plan, got = plan;
+        const ew = E[2] - E[0], eh = E[3] - E[1];
         // the preview reads the picture as it is now; above `patchPreviewMax` only the outline follows
         let src = null, maskC = null, ghost = null;
         if (ew * eh <= InpaintEditor.patchPreviewMax) {
@@ -295,6 +277,40 @@ export class HealPart {
             if (mode !== "source") ghost = this.patchPiece(src, E, maskC);
         } else this.setStatus(`A large selection: the outline follows the drag, the ${move ? "move" : "patch"} shows when you let go.`);
         this.pointer = { kind: "patchdrag", tool: move ? "contentmove" : "patch", mode, start: [ix, iy], startPx: this.toCanvasPx(e), d: [0, 0], moved: false, E, selA: got.selA, lim, src, maskC, ghost, prevD: null };
+    }
+
+    /**
+     * What a patch or a content-aware move of the selection on the active layer may do, checked as the press checks it:
+     * `{ layer, E, selA, lim }` (`patchExtent`'s extent and alpha, `lim` the box the moved piece stays in), or `{ why,
+     * kind }` with the status line's words (the layer's state plain, a missing model or a size as a warning, item 45).
+     * The drag (patchPress) and the app's patch_selection command take it alike.
+     * @param {boolean} move the content-aware move (Move or Extend), else the patch (Source or Destination)
+     * @param {string} mode "source", "destination", "move" or "extend"
+     */
+    patchPlan(move, mode) {
+        const name = move ? "Content-aware move" : "Patch";
+        const layer = this.activeLayer();
+        let why = this.patchRefusal(layer, name), whyKind = "info", got = null;
+        if (!why && mode === "move" && !host.removeModel()) { why = "Content-aware move needs the LaMa model to fill the old place: download it in Settings › Helpers (in-app models), or set Mode to Extend."; whyKind = "warn"; }
+        if (!why) {
+            // the move takes the selection as the ants show it (alpha 128 and up) and lands it whole, its band blending the
+            // edge: a feathered tail taken at full strength erased and copied what was selected by a few per cent
+            try { got = this.patchExtent(name, move ? 128 : 1); } catch (err) { why = String((err && err.message) || err); whyKind = failKind(err); }
+            if (!why && !got) why = `Nothing is selected to ${move ? "move" : "patch"}.`;
+        }
+        if (why) return { why, kind: whyKind };
+        const E = got.E, ew = E[2] - E[0], eh = E[3] - E[1], span = Math.max(ew, eh);
+        if (mode === "move" && span > InpaintEditor.removeMaxHole) return { why: `Content-aware move fills up to ${InpaintEditor.removeMaxHole.toLocaleString()} px across where the selection was, and this one spans ${span.toLocaleString()} px: move it in parts, or use Extend.`, kind: "warn" };
+        const lim = [0, 0, this.width, this.height];
+        if (layer) {
+            const L = [layer.x, layer.y, layer.x + layer.w, layer.y + layer.h];
+            // written where the selection is: the spot (Source) or the old place (Move)
+            if ((mode === "source" || mode === "move") && (E[0] < L[0] || E[1] < L[1] || E[2] > L[2] || E[3] > L[3])) return { why: `The selection reaches past ${layer.name}: pick a layer that covers it, or the base.`, kind: "info" };
+            // written where it is dropped: inside the layer too
+            if (mode !== "source") { lim[0] = Math.max(0, L[0]); lim[1] = Math.max(0, L[1]); lim[2] = Math.min(this.width, L[2]); lim[3] = Math.min(this.height, L[3]); }
+        }
+        if (lim[2] - lim[0] < ew || lim[3] - lim[1] < eh) return { why: `The selection is larger than ${layer ? layer.name : "the picture"}: there is nowhere to ${move ? "move" : "copy"} it to.`, kind: "warn" };
+        return { layer, E, selA: got.selA, lim };
     }
 
     /** The picture over `box` (inside it) cut to the selection's shape (`maskC`, the box's size), as a canvas of the box. */

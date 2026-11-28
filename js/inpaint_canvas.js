@@ -1001,7 +1001,9 @@ class InpaintEditor {
             const key = String(t.index);
             live.add(key);
             const k = this.settingKind(t);
-            const label = `${t.node.title || t.node.type} · ${t.inputName}`;
+            // one output wired to several inputs is one row (the app's sharedRows): the label says how many more it feeds
+            const more = Array.isArray(t.alsoLabels) ? t.alsoLabels.length : 0;
+            const label = `${t.node.title || t.node.type} · ${t.inputName}${more ? ` + ${more} more` : ""}`;
             const type = k.kind === "number" ? k.type : (k.kind === "boolean" ? "BOOLEAN" : (k.kind === "combo" ? "COMBO" : "STRING"));
             const cur = this.settings[key];
             // the app's local recipes give a key with the recipe in it; the node's graph targets have none
@@ -1038,7 +1040,7 @@ class InpaintEditor {
             if (!entry) continue;
             const k = this.settingKind(t);
             const lab = el("label", null, entry.label);
-            lab.title = `setting_${t.index} → ${entry.label}`;
+            lab.title = `setting_${t.index} → ${Array.isArray(t.alsoLabels) && t.alsoLabels.length ? [`${t.node.title || t.node.type} · ${t.inputName}`, ...t.alsoLabels].join(", ") : entry.label}`;
             let control;
             // onSettingSet: the app keeps a row you set as the recipe's value for every tab (issue #12); the node has none
             const commit = (v) => { entry.value = v; if (t.widget) { try { t.widget.value = v; } catch (_) { /* read-only */ } } this.notifyChanged(); this.refreshRefLayout(); if (typeof this.onSettingSet === "function") this.onSettingSet(entry.target, v); };

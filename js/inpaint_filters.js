@@ -1309,7 +1309,7 @@ export const FILTERS = {
                 default: [],
                 schema: {
                     type: "array",
-                    description: "Up to 4 lights: [{ id, type, x, y, dist, intensity, color, diffusion, on, range?, cone?, edge?, aim? }]",
+                    description: "Up to 4 lights: [{ id, type, x, y, dist, intensity, color, diffusion, on, range?, cone?, edge?, aim?, gobo?, gobo_layer? }] (gobo none / blinds / window / leaves / stripes, or layer with gobo_layer a layer id)",
                     items: { type: "object" },
                 },
                 example: [{ id: "light_1", type: "point", x: 256, y: 256, dist: -30, intensity: 100, color: 5500, diffusion: 30, on: true }],
@@ -1318,15 +1318,21 @@ export const FILTERS = {
             { key: "ambient", label: "Ambient", min: 0, max: 100, step: 1, default: 15, unit: "%" },
             { key: "depth_scale", label: "Depth", min: 5, max: 200, step: 1, default: 50, unit: "%" },
             { key: "shadows", label: "Shadows", min: 0, max: 100, step: 1, default: 60, unit: "%" },
+            // phase 2: horizon AO from the depth map on the added light and the Ambient fill; 0 for a layer saved before
+            // (the persisted defaults fill it in), a new relight layer starts at 50 (addFilterLayer)
+            { key: "ao", label: "Occlusion", min: 0, max: 100, step: 1, default: 0, unit: "%", title: "Darkens the light you add, and the Ambient fill, where the depth map closes the picture in: creases, corners, the ground next to an object. The picture's own light keeps its own shadows." },
             { key: "sigma", label: "Smooth normals", min: 0, max: 8, step: 0.5, default: 2, hidden: true },
             { key: "recover", label: "Recover shadows", min: 1, max: 6, step: 0.1, default: 3, hidden: true },
             // Deep paint's surface maps (docs/PLAN_SURFACE_PAINT.md SP6): the light lands on the picture's own colour
             // (B - R) / S and keeps its reflections, in place of the colour fitted from the depth map's light, and its
             // facing comes from MoGe-2's normals when the document has them (the shadows still from the depth map)
             { key: "surface", label: "Surface maps", type: "bool", default: false, surfaceOnly: true, title: "Light the picture's own colour from its surface maps (Image › Surface Maps), keep its reflections and take the surfaces' facing from their normals, in place of the colour and the facing estimated from the depth map (the shadows still come from it). Off, or without the maps, relight works as before." },
+            // phase 2: perspective from MoGe-2's point map (inpaint_relight.js relightCamera); a new layer has it on when
+            // the point map is there, a layer saved before keeps the relief seen from above
+            { key: "perspective", label: "Perspective", type: "bool", default: false, surfaceOnly: true, title: "Place the picture and the lights in metres in front of the camera the surface maps measured (Image › Surface Maps): a light near the camera lights the near things more than the far ones, its Range is in the scene's size, and Close/Far moves it along its line of sight. The shadows still come from the depth map's relief. Without the surface maps' points the relief is seen straight from above, as before." },
             { key: "route", type: "custom", default: "app" },
         ],
-        maps: (p) => (p && p.surface ? ["depth", "shading", "residual", "normals"] : ["depth"]),
+        maps: (p) => [...(p && p.surface ? ["depth", "shading", "residual", "normals"] : ["depth"]), ...(p && p.perspective ? ["points"] : [])],
         wholeStats: relightStats,
         wholeStatsSize: 256,
         wholeStatsParams: ["depth_scale", "sigma"],   // what the fit reads of the layer's own parameters: a light drag keeps it

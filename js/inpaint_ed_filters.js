@@ -335,6 +335,9 @@ export class FiltersPart {
         if (id === "relight") {
             const relightConf = host.getRelightSettings ? host.getRelightSettings() : null;
             params.route = "app";
+            params.ao = 50;   // phase 2: a new layer starts with the Occlusion on; a layer saved before reads 0
+            // phase 2: in perspective when MoGe-2's points are there (relightCamera); a layer saved before stays from above
+            if (this.maps && this.maps.points && this.maps.points.data) params.perspective = true;
             // SP6: a picture with surface maps lights its own colour (docs/PLAN_SURFACE_PAINT.md); a layer made before stays
             if (this.hasSurfaceMaps && this.hasSurfaceMaps()) params.surface = true;
             if (relightConf) {
@@ -658,6 +661,8 @@ export class FiltersPart {
         if (id === "relight") {
             const relightConf = host.getRelightSettings ? host.getRelightSettings() : null;
             layer.params.route = "app";
+            layer.params.ao = 50;
+            if (this.maps && this.maps.points && this.maps.points.data) layer.params.perspective = true;
             if (relightConf) {
                 if (relightConf.strength !== undefined) layer.params.strength = relightConf.strength;
                 if (relightConf.style !== undefined) layer.params.style = relightConf.style;
@@ -840,6 +845,8 @@ export class FiltersPart {
             // a stroke on the layer is drawn over its pixels per pass (`ownPixelsFor`): every dab moves `pixelVersion`
             if (!forRun && this.liveStrokeOn(layer)) baseKey.push("stroke", this.pixelVersion);
         }
+        // relight's layer gobos (phase 2): the pass is made again when a gobo's layer changes
+        if (layer.filter === "relight" && typeof this.relightGoboSources === "function") baseKey.push("gobo", this.relightGoboSources(layer).key);
         const isEffectView = this.effectViewOf(layer, forRun);
         if (isEffectView) baseKey.push(true);
         if (layer.params && layer.params.limit) baseKey.push(!!plain);

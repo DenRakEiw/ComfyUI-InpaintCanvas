@@ -471,6 +471,17 @@ never both into one node: the rows would go twice. **Copy rows** puts the rows,
 measured against the whole picture, on the clipboard (a page served over plain
 http from another machine has no clipboard: wire `box_prompt` there).
 
+**`ming_caption`** (0.4.2) carries the prompt as Ming Image's own JSON caption:
+`canvas_settings` with the crop's aspect ratio, the prompt as the base layer
+over the whole canvas, then a layer per New and Text box (a Text box's layer
+opens with `Text layer reading "..."`) and per Keep box with a description, each
+with its centre and size in the crop (`cx, cy, w, h`). Move, Remove and From
+reference have no counterpart there and are left out with a note. Wire it into
+the prompt of Ming Image's text encoder (Text Encode Ming Image Edit, or CLIP
+Text Encode for a new picture) with `crop_image` as its first image. With the
+switch off it is the plain prompt, as `box_prompt` is. When only `ming_caption`
+is wired, the notes are Ming's.
+
 ### Generate: API or local, denoise, seed, refine
 
 **VRAM and the helper models.** Select by text, object selection, cutouts
@@ -733,9 +744,10 @@ Outputs
 | `setting_1` ... `setting_8`  | wildcard outputs driven from the editor's Settings section              |
 | `box_prompt`                 | the prompt with FLUX 3's box sentences and JSON rows (*Boxes for FLUX 3*); the plain prompt while the Boxes switch is off |
 | `elements`                   | the New and Text boxes as bounding-box elements (`ARRAY`, for a `bounding_boxes` input on a new image) |
+| `ming_caption`               | the prompt as Ming Image's JSON caption with the boxes as its layers (0.4.2); the plain prompt while the Boxes switch is off |
 
 Only ever appended, so saved workflows keep working. The node shows only the
-connected setting slots plus one free one, then `box_prompt` and `elements`
+connected setting slots plus one free one, then `box_prompt`, `elements` and `ming_caption`
 (the frontend maps them to the backend's slots after `setting_8`). (A `reference_images` output
 existed for a few hours on 2026-09-05; references now ride in `crop_image`,
 and the old output is removed from loaded workflows.)

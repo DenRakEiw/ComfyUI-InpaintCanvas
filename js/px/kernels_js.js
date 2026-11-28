@@ -2263,6 +2263,84 @@ export function shadowMarch(depth, w, h, scale, light, radius, taps, steps, bias
     return dst;
 }
 
+/**
+ * The `[cos, sin]` pairs of `n` (1..16) directions around the circle, half a step off the axes: the table both twins of
+ * `horizonAo` read (the Rust kernel takes it from here, so no sine of its own differs in the last bit).
+ * @param {number} n
+ * @returns {Float64Array}
+ */
+export function aoDirections(n) {
+    const nd = Math.max(1, Math.min(16, Math.round(Number(n)) || 8));
+    const out = new Float64Array(nd * 2);
+    for (let k = 0; k < nd; k++) {
+        const a = (k + 0.5) * ((2 * Math.PI) / nd);
+        out[2 * k] = Math.cos(a);
+        out[2 * k + 1] = Math.sin(a);
+    }
+    return out;
+}
+
+/**
+ * Horizon-based ambient occlusion on the u16 height field (relight phase 2), the twin of crates/px relight.rs
+ * `horizon_ao`, in the same f64 arithmetic: the height of a texel is (65535 - d) * scale / 65535; per pixel and direction
+ * of `aoDirections(dirs)`, `steps` samples at max(1, radius t^2), t = (s + 1) / steps, from the pixel's centre; a sample
+ * above the pixel occludes by the sine of its elevation times 1 - t^4 (1 - (d / radius)^2), the direction by its largest (the horizon), a
+ * sample outside the map ends it. The answer, 1 - the mean, as u8 (255 open) for rows row0..; a full-size `out` takes
+ * them at row0 * w.
+ * @returns {Uint8Array}
+ */
+export function horizonAo(depth, w, h, scale, radius, dirs, steps, row0 = 0, rows = h - row0, out = null) {
+    const bandRows = Math.max(0, Math.min(rows, h - row0));
+    const full = out && out.length >= w * h && row0 > 0;
+    const dst = out || new Uint8Array(w * bandRows);
+    const base = full ? row0 * w : 0;
+    const tab = aoDirections(dirs), nd = tab.length / 2;
+    const ns = Math.max(1, Math.min(32, Math.round(Number(steps)) || 12));
+    const inv = scale / 65535;
+    const dist = new Float64Array(ns), dist2 = new Float64Array(ns), weight2 = new Float64Array(ns);
+    for (let s = 0; s < ns; s++) {
+        const t = (s + 1) / ns;
+        const d = radius * t * t;
+        const ds = d < 1 ? 1 : d;
+        const tt = t * t;
+        const wt = 1 - tt * tt;
+        dist[s] = ds;
+        dist2[s] = ds * ds;
+        weight2[s] = wt * wt;
+    }
+    for (let r = 0; r < bandRows; r++) {
+        const y = row0 + r, py = y + 0.5, row = y * w, oRow = base + r * w;
+        for (let x = 0; x < w; x++) {
+            const px = x + 0.5;
+            const z0 = (65535 - depth[row + x]) * inv;
+            let sum = 0;
+            for (let k = 0; k < nd; k++) {
+                const cx = tab[2 * k], cy = tab[2 * k + 1];
+                // the squared sine times the squared weight (no root in the loop); the weights only fall, so once the
+                // best reaches a step's weight no later sample can pass it
+                let best2 = 0;
+                for (let s = 0; s < ns; s++) {
+                    const w2 = weight2[s];
+                    if (best2 >= w2) break;
+                    const ds = dist[s];
+                    const sx = px + cx * ds, sy = py + cy * ds;
+                    if (sx < 0 || sy < 0 || sx >= w || sy >= h) break;
+                    const dz = (65535 - depth[Math.floor(sy) * w + Math.floor(sx)]) * inv - z0;
+                    if (dz > 0) {
+                        const num = dz * dz;
+                        const occ2 = num / (num + dist2[s]) * w2;
+                        if (occ2 > best2) best2 = occ2;
+                    }
+                }
+                sum += Math.sqrt(best2);
+            }
+            const v = Math.floor((1 - sum / nd) * 255 + 0.5);
+            dst[oRow + x] = v <= 0 ? 0 : v >= 255 ? 255 : v;
+        }
+    }
+    return dst;
+}
+
 
 // ---- the selection's combine (docs/PLAN_WASM_BUILD.md §4.3, K5) -------------------------------------------------------
 

@@ -581,6 +581,24 @@ export class ExportPart {
     renderInfoRows() {
         if (this.resizeW && this.width && document.activeElement !== this.resizeW && document.activeElement !== this.resizeH) { this.resizeW.value = this.width; this.resizeH.value = this.height; }
         if (!this.infoEl) return;
+        const rows = this.infoRows();
+        // as text: a name such as "<image3>" is no tag
+        this.infoEl.replaceChildren(...rows.flatMap(([k, v]) => {
+            const key = document.createElement("span"), val = document.createElement("b");
+            key.textContent = k; val.textContent = v;
+            return [key, val];
+        }));
+        if (this.canvasInfo) this.canvasInfo.textContent = this.frameInfoText();
+    }
+
+    /**
+     * The Info panel's rows as `[label, text]` pairs: what the next Generate sends (the canvas, the selection, the crop
+     * and its edge, the emitted size and batch, the control layers, the references and where each goes, the result
+     * input). The app's crop_info command reports them too; empty without a picture.
+     * @returns {Array<[string, string]>}
+     */
+    infoRows() {
+        /** @type {Array<[string, string]>} */
         const rows = [];
         if (this.base) {
             rows.push(["Canvas", `${this.width} × ${this.height}`]);
@@ -628,13 +646,7 @@ export class ExportPart {
             const rs = this.resultInputState();
             rows.push(["Result", `${this.genSettings.mode} → ${rs.name}${rs.wired ? (rs.fallback ? " (only input wired)" : "") : " (not wired!)"}` + (this.genSettings.mode === "local" && this.genSettings.refine ? " · refine" : "")]);
         }
-        // as text: a name such as "<image3>" is no tag
-        this.infoEl.replaceChildren(...rows.flatMap(([k, v]) => {
-            const key = document.createElement("span"), val = document.createElement("b");
-            key.textContent = k; val.textContent = v;
-            return [key, val];
-        }));
-        if (this.canvasInfo) this.canvasInfo.textContent = this.frameInfoText();
+        return rows;
     }
 }
 

@@ -106,8 +106,9 @@ function extentOf(box, p) {
  * How many cells the shadow grid of this coverage would have for `params`, with the object's box: `{ cells, box }`,
  * null when the coverage has no opaque cell.
  */
-export function shadowExtent(alpha, w, h, params = {}) {
-    const box = alphaBox(alpha, w, h);
+export function shadowExtent(alpha, w, h, params = {}, solid = null) {
+    // `solid`: a coarser source's most opaque pixel per cell (coarserCoverage), which the box and the foot are found on
+    const box = alphaBox(solid || alpha, w, h);
     if (!box) return null;
     const e = extentOf(box, shadowParams(params));
     return { cells: e.gw * e.gh, box };
@@ -116,16 +117,25 @@ export function shadowExtent(alpha, w, h, params = {}) {
 /**
  * A coverage source made `f` times coarser (whole f x f blocks averaged, the last ones partial): `{ alpha, w, h }` and
  * the rest of `src` with its scales divided by `f`, so the image mapping (`x0 + (cell + 0.5) / sx`) still holds.
+ * `solid` is each block's most opaque pixel (of `src.solid` when the source has one): the object's box and its foot are
+ * found on it, so a pole or a chair's legs thinner than a block still stand where they end (the Fable review of
+ * 2026-11-16, shadow-thin-object-coarsened-away: their mean fell below SOLID and the foot jumped to the seat, or the
+ * layer was refused as having nothing opaque). The shadow's strength stays the mean.
  */
 export function coarserCoverage(src, f) {
     const w = Math.max(1, Math.ceil(src.w / f)), h = Math.max(1, Math.ceil(src.h / f));
-    const sum = new Float32Array(w * h), n = new Float32Array(w * h);
+    const sum = new Float32Array(w * h), n = new Float32Array(w * h), mx = new Float32Array(w * h);
+    const from = src.solid || src.alpha;
     for (let y = 0; y < src.h; y++) {
         const row = ((y / f) | 0) * w, srow = y * src.w;
-        for (let x = 0; x < src.w; x++) { const i = row + ((x / f) | 0); sum[i] += src.alpha[srow + x]; n[i] += 1; }
+        for (let x = 0; x < src.w; x++) {
+            const i = row + ((x / f) | 0);
+            sum[i] += src.alpha[srow + x]; n[i] += 1;
+            if (from[srow + x] > mx[i]) mx[i] = from[srow + x];
+        }
     }
     for (let i = 0; i < sum.length; i++) sum[i] = n[i] ? sum[i] / n[i] : 0;
-    return { ...src, alpha: sum, w, h, sx: src.sx / f, sy: src.sy / f };
+    return { ...src, alpha: sum, solid: mx, w, h, sx: src.sx / f, sy: src.sy / f };
 }
 
 /**
@@ -134,8 +144,9 @@ export function coarserCoverage(src, f) {
  * own, `{ data, w, h, x, y, box, foot, reach, trim }`: its cell (0, 0) is cell (x, y) of the coverage grid, `trim`
  * [x0, y0, x1, y1) the part above EPS in its own cells (null when nothing is). Null when the coverage has no opaque cell.
  */
-export function contactShadow({ alpha, w, h, params = {}, depthAt = null, box = null }) {
-    box = box || alphaBox(alpha, w, h);
+export function contactShadow({ alpha, w, h, params = {}, depthAt = null, box = null, solid = null }) {
+    // `solid` (coarserCoverage): the box, the foot and the columns the object stands on come from it, the strength from alpha
+    box = box || alphaBox(solid || alpha, w, h);
     if (!box) return null;
     const p = shadowParams(params);
     const { foot, H, R, sigma, sigmaCore, k, up, gx0, gy0, gw, gh } = extentOf(box, p);
@@ -169,7 +180,9 @@ export function contactShadow({ alpha, w, h, params = {}, depthAt = null, box = 
     if (typeof depthAt === "function") {
         // the depth under the contact: the median over the columns the object stands on
         const cols = [];
-        for (let x = box.x0; x <= box.x1; x++) if (prof[x] >= SOLID) cols.push(x);
+        const sp = solid ? new Float32Array(w) : prof;
+        if (solid) for (let y = Math.max(0, foot - cRows + 1); y <= foot; y++) for (let x = 0; x < w; x++) sp[x] = Math.max(sp[x], solid[y * w + x]);
+        for (let x = box.x0; x <= box.x1; x++) if (sp[x] >= SOLID) cols.push(x);
         const step = Math.max(1, Math.floor(cols.length / 64));
         const ds = [];
         for (let i = 0; i < cols.length; i += step) { const v = depthAt(cols[i], foot); if (Number.isFinite(v)) ds.push(v); }

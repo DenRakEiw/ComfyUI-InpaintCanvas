@@ -9,7 +9,7 @@ import { snapField, snapParams, u16At, snapRgb, SNAP_GLSL } from "./inpaint_edge
 import { sstep } from "./inpaint_weights.js";
 import { registerGLFilter } from "./inpaint_filters_gl.js";
 import { bilinearResize } from "./inpaint_depth.js";
-import { heightNormals, shadowMarch, boxBlurs } from "./px/kernels.js";
+import { heightNormals, shadowMarch, boxBlurs, horizonAo } from "./px/kernels.js";
 import { CancelledError } from "./inpaint_pool.js";
 import { RGB16_GLSL, rgb16Bilinear, rgb16Views } from "./inpaint_surfacefx.js";
 
@@ -344,7 +344,187 @@ export const KELVIN_PRESETS = Object.freeze([
     Object.freeze({ kelvin: 10000, label: "Blue sky" }),
 ]);
 
-export const SPOT_GOBOS = Object.freeze(["none", "blinds", "window", "leaves", "stripes"]);
+export const SPOT_GOBOS = Object.freeze(["none", "blinds", "window", "leaves", "stripes", "layer"]);
+
+// ---- a gobo from a layer (relight phase 2) ----------------------------------------------------------------------------
+// A spot whose gobo is "layer" projects the layer `gobo_layer` names: its pixels with its mask, fitted into a square
+// cell of RELIGHT_GOBO_CELL px (the four spots' cells in one 2 x 2 atlas, one texture), as luminance times alpha: white
+// and opaque lets the light through, black or transparent stops it (to 5 %, as the patterns). The square spans the
+// cone (its inner edge at the cell's middle of each side), its x along the picture's x and its y along the picture's
+// y, so a spot aimed straight at the picture shows the layer as it lies on the canvas; outside the square no light.
+
+/** A gobo cell's side in the atlas (the atlas is twice that on each side). */
+export const RELIGHT_GOBO_CELL = 512;
+
+/** The atlas value of an RGBA8 pixel: its luminance times its alpha, 0..255 (R = G = B = A). */
+export function goboFromRgba(rgba) {
+    const out = new Uint8Array(rgba.length);
+    for (let i = 0; i < rgba.length; i += 4) {
+        const v = Math.round((0.2126 * rgba[i] + 0.7152 * rgba[i + 1] + 0.0722 * rgba[i + 2]) * rgba[i + 3] / 255);
+        out[i] = v; out[i + 1] = v; out[i + 2] = v; out[i + 3] = v;
+    }
+    return out;
+}
+
+/**
+ * A layer gobo's value 0..1 at the spot's square coordinates (x, y in -1..1 across the cone) in cell `cell` of the
+ * atlas (`{ data, w, h }`, RGBA8, bilinear at the texel centres as the shader's linear filter); 0 outside the square.
+ */
+export function goboLayerValue(atlas, cell, x, y) {
+    if (!atlas || !atlas.data || !(Math.abs(x) <= 1 && Math.abs(y) <= 1)) return 0;
+    const C = RELIGHT_GOBO_CELL;
+    const px = Math.max(0.5, Math.min(C - 0.5, (x * 0.5 + 0.5) * C)) + (cell % 2) * C;
+    const py = Math.max(0.5, Math.min(C - 0.5, (y * 0.5 + 0.5) * C)) + Math.floor(cell / 2) * C;
+    return sampleRgbaBilinear(atlas.data, atlas.w, atlas.h, px, py)[0] / 255;
+}
+
+/**
+ * The axes a layer gobo lies on, for a spot pointing along the unit `s`: x the picture's x without its part along s
+ * (the picture's y for a spot along x), y = x cross s. A spot along -z gives x = (1, 0, 0), y = (0, 1, 0).
+ */
+export function goboLayerAxes(sx, sy, sz) {
+    let ux = 1 - sx * sx, uy = -sx * sy, uz = -sx * sz;
+    if (Math.hypot(ux, uy, uz) < 1e-4) { ux = -sy * sx; uy = 1 - sy * sy; uz = -sy * sz; }
+    const ul = Math.hypot(ux, uy, uz) || 1;
+    ux /= ul; uy /= ul; uz /= ul;
+    return [ux, uy, uz, uy * sz - uz * sy, uz * sx - ux * sz, ux * sy - uy * sx];
+}
+
+// ---- perspective (relight phase 2) -----------------------------------------------------------------------------------
+// With the switch `perspective` and MoGe-2's point map in the document (Image > Surface Maps), relight places every
+// pixel and every light in metres in front of a camera, instead of on the depth map's relief seen straight from above:
+// a pixel at (u, v) lies at ((u - cx) / F, (v - cy) / F, -1) * Z (x right, y down, z towards the viewer, as the
+// normals), F the point map's focal length and (cx, cy) its centre on the picture, and Z from the depth map by the
+// line 1 / Z = alpha + beta * far fitted to the point map's own distances. A point, spot or its aim lies on the ray
+// through its handle, Close/Far moving it along that ray (-30: 30 % of the way from the surface there to the camera),
+// so the handle stays where the light is seen; its Range is in a scale of the scene's size (the picture's width at the
+// middle distance). A sun keeps its direction. Gloss looks back at the camera, not straight down. The shadows and the
+// Occlusion still come from the depth map's relief (the march stays on the height field).
+
+/** The fewest point-map samples the camera's fit takes. */
+export const RELIGHT_CAMERA_MIN = 32;
+
+const CAMERAS = new WeakMap();   // depth map -> { key, cam }
+
+/**
+ * The camera relight's perspective works in, from the depth map `D` and MoGe-2's point map `P` (rgb16, meta lo, hi,
+ * f): `M` and `o` take a depth-map pixel (mx, my) to ((u - cx) / F, (v - cy) / F), `alpha` and `beta` give 1 / Z from
+ * the depth map's far value, `zmax` caps Z (the sky), `S` the scene's size (the Range's unit, metres). Null without
+ * the maps, with too few points, or when the fit does not say "farther is farther" (beta >= 0). Cached per depth map.
+ */
+export function relightCamera(D, P) {
+    if (!D || !D.data || !P || !P.data || !P.meta || !(P.meta.f > 0) || !Array.isArray(P.meta.lo) || !Array.isArray(P.meta.hi)) return null;
+    const key = `${relightMapKey(D)}|${relightMapKey(P)}|${P.w}x${P.h}|${P.meta.f}`;
+    const hit = CAMERAS.get(D);
+    if (hit && hit.key === key) return hit.cam;
+    const cam = fitCamera(D, P);
+    CAMERAS.set(D, { key, cam });
+    return cam;
+}
+
+function fitCamera(D, P) {
+    const pxf = P.xf || [P.w, 0, 0, P.h, 0, 0];
+    const z0 = P.meta.lo[2], zs = (P.meta.hi[2] - P.meta.lo[2]) / 65535;
+    const step = Math.max(1, Math.floor(Math.max(P.w, P.h) / 64));
+    let n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    const zsList = [];
+    for (let v = Math.floor(step / 2); v < P.h; v += step) {
+        for (let u = Math.floor(step / 2); u < P.w; u += step) {
+            const i = (v * P.w + u) * 3;
+            if (P.data[i] === 0 && P.data[i + 1] === 0 && P.data[i + 2] === 0) continue;   // a point the mask dropped
+            const Z = z0 + P.data[i + 2] * zs;
+            if (!(Z > 0)) continue;
+            const qu = (u + 0.5) / P.w, qv = (v + 0.5) / P.h;
+            const far = sampleMap(D, pxf[0] * qu + pxf[2] * qv + pxf[4], pxf[1] * qu + pxf[3] * qv + pxf[5]);
+            const y = 1 / Z;
+            n++; sx += far; sy += y; sxx += far * far; sxy += far * y;
+            zsList.push(Z);
+        }
+    }
+    if (n < RELIGHT_CAMERA_MIN) return null;
+    const den = n * sxx - sx * sx;
+    if (!(Math.abs(den) > 1e-12)) return null;
+    const beta = (n * sxy - sx * sy) / den, alpha = (sy - beta * sx) / n;
+    if (!(beta < 0) || !Number.isFinite(alpha)) return null;
+    zsList.sort((a, b) => a - b);
+    const zmed = zsList[Math.floor(zsList.length / 2)];
+    // the point map's focal length and centre on the picture (packPoints: the principal point at the map's centre)
+    const colU = Math.hypot(pxf[0], pxf[1]), colV = Math.hypot(pxf[2], pxf[3]);
+    const F = P.meta.f * colU / P.w;
+    const cx = pxf[0] * 0.5 + pxf[2] * 0.5 + pxf[4], cy = pxf[1] * 0.5 + pxf[3] * 0.5 + pxf[5];
+    // a depth-map pixel to the picture, then to the camera's normalised coordinates
+    const dxf = D.xf || [D.w, 0, 0, D.h, 0, 0];
+    const M = [dxf[0] / (D.w * F), dxf[2] / (D.h * F), dxf[1] / (D.w * F), dxf[3] / (D.h * F)];
+    const o = [(dxf[4] - cx) / F, (dxf[5] - cy) / F];
+    return { M, o, alpha, beta, zmax: 4 * P.meta.hi[2], S: zmed * Math.max(colU, colV) / F, F, cx, cy, zmed };
+}
+
+/** Z at a depth map's far value (relightCamera's line, capped at zmax). */
+export function cameraZ(cam, far) {
+    return 1 / Math.max(cam.alpha + cam.beta * far, 1 / cam.zmax);
+}
+
+/**
+ * A depth-map pixel's place in metres (towards the viewer as +z), at its far value.
+ * @returns {[number, number, number]}
+ */
+export function cameraPoint(cam, mx, my, far) {
+    const Z = cameraZ(cam, far);
+    return [(cam.M[0] * mx + cam.M[1] * my + cam.o[0]) * Z, (cam.M[2] * mx + cam.M[3] * my + cam.o[1]) * Z, -Z];
+}
+
+/** Whether a relight layer lights in perspective: its switch on and a camera from the document's maps. */
+export function relightPerspOf(params, info) {
+    if (!params || !params.perspective || !info || !info.maps) return null;
+    return relightCamera(info.maps.depth, info.maps.points);
+}
+
+/**
+ * A light in perspective: lightToMap's answer with the position (mx, my, mz = lz), the Range and a spot's aim in
+ * metres (a sun keeps its direction). The handle's place on the picture through the depth map's pixel frame.
+ */
+export function lightToCamera(light, map, cam, params = null) {
+    const lm = lightToMap(light, map, params);
+    if (light.type === "sun" || !cam) return lm;
+    const toPx = (x, y) => {
+        if (!map || !map.xf) return [x, y];
+        const m = passToMap(map, 1);
+        return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+    };
+    const dist = Number.isFinite(light.dist) ? Number(light.dist) : -30;
+    const [hx, hy] = toPx(Number(light.x) || 0, Number(light.y) || 0);
+    const Zs = cameraZ(cam, sampleMap(map, light.x, light.y));
+    const k = Math.max(0.02, 1 + dist / 100);
+    const nx = cam.M[0] * hx + cam.M[1] * hy + cam.o[0], ny = cam.M[2] * hx + cam.M[3] * hy + cam.o[1];
+    const ZL = Zs * k;
+    const out = { ...lm, mx: nx * ZL, my: ny * ZL, mz: -ZL, lz: -ZL, rangeInMapPixels: (Math.max(1, Number.isFinite(light.range) ? Number(light.range) : 50) / 100) * cam.S };
+    if (light.aim && Array.isArray(light.aim)) {
+        const [ax, ay] = toPx(Number(light.aim[0]) || 0, Number(light.aim[1]) || 0);
+        const Za = cameraZ(cam, sampleMap(map, light.aim[0], light.aim[1]));
+        out.aim = [(cam.M[0] * ax + cam.M[1] * ay + cam.o[0]) * Za, (cam.M[2] * ax + cam.M[3] * ay + cam.o[1]) * Za, -Za];
+    }
+    return out;
+}
+
+/**
+ * The shader's one texture for the AO map and the gobo atlas (a filter has ten sampler units, relight's maps take the
+ * rest): the AO map at the top left, the atlas below it at row `goboY`, each read clamped to its own part. Kept on the
+ * layer's cache under the two maps' keys; null when there is neither.
+ * @returns {{ data: Uint8Array, w: number, h: number, key: string, goboY: number }|null}
+ */
+export function relightAux(cache, ao, gobo) {
+    if (!ao && !gobo) return null;
+    const key = `${ao ? ao.key + "@" + ao.w + "x" + ao.h : "-"}|${gobo ? gobo.key : "-"}`;
+    if (cache && cache.aux && cache.aux.key === key) return cache.aux;
+    const w = Math.max(ao ? ao.w : 1, gobo ? gobo.w : 1), goboY = ao ? ao.h : 0, h = goboY + (gobo ? gobo.h : 0);
+    const data = new Uint8Array(w * h * 4);
+    const put = (src, y0) => { for (let y = 0; y < src.h; y++) data.set(src.data.subarray(y * src.w * 4, (y + 1) * src.w * 4), ((y0 + y) * w) * 4); };
+    if (ao) put(ao, 0);
+    if (gobo) put(gobo, goboY);
+    const aux = { data, w, h, key, goboY };
+    if (cache) cache.aux = aux;
+    return aux;
+}
 
 export const LIGHT_PRESETS = Object.freeze([
     Object.freeze({
@@ -690,7 +870,10 @@ export function normalizeLights(list, size = null) {
         const cone = Math.max(1, Math.min(89, Number.isFinite(coneVal) ? coneVal : 30));
         const edgeVal = Number(item.edge);
         const edge = Math.max(0, Math.min(100, Number.isFinite(edgeVal) ? edgeVal : 20));
-        const gobo = (typeof item.gobo === "string" && SPOT_GOBOS.includes(item.gobo)) ? item.gobo : "none";
+        let gobo = (typeof item.gobo === "string" && SPOT_GOBOS.includes(item.gobo)) ? item.gobo : "none";
+        // a layer gobo names its layer by id; without one it is no gobo
+        const goboLayer = gobo === "layer" && typeof item.gobo_layer === "string" ? item.gobo_layer.trim().slice(0, 200) : "";
+        if (gobo === "layer" && !goboLayer) gobo = "none";
 
         let aim = [Math.round(x), Math.round(y + 100)];
         if (Array.isArray(item.aim) && item.aim.length >= 2) {
@@ -716,6 +899,7 @@ export function normalizeLights(list, size = null) {
             cone,
             edge,
             gobo,
+            ...(gobo === "layer" ? { gobo_layer: goboLayer } : {}),
             aim,
         });
     }
@@ -1026,7 +1210,7 @@ export function relightShoulder(base, x) {
  *   fitted route by the trust of RELIGHT_SURFACE_TRUST
  * @returns {[number, number, number, number]} Output pixel RGBA in 0..255
  */
-export function shadePixel(srcRgba, normal, mapCoord, lights, params = null, fit = null, visValues = null, surf = null) {
+export function shadePixel(srcRgba, normal, mapCoord, lights, params = null, fit = null, visValues = null, surf = null, ao = 1, view = null) {
     const sr = Number(srcRgba[0]) / 255.0;
     const sg = Number(srcRgba[1]) / 255.0;
     const sb = Number(srcRgba[2]) / 255.0;
@@ -1163,9 +1347,10 @@ export function shadePixel(srcRgba, normal, mapCoord, lights, params = null, fit
         let specTerm = 0.0;
         const specularPct = Number.isFinite(l.specular) ? Number(l.specular) : 0;
         if (specularPct > 0 && dotNL > 0) {
-            const hx = dirX;
-            const hy = dirY;
-            const hz = dirZ + 1.0;
+            // towards the viewer: straight up, or back at the camera in perspective (relightPerspOf)
+            const hx = dirX + (view ? view[0] : 0);
+            const hy = dirY + (view ? view[1] : 0);
+            const hz = dirZ + (view ? view[2] : 1.0);
             const hLen = Math.hypot(hx, hy, hz);
             if (hLen > 1e-6) {
                 const ndh = Math.max(0.0, (nx * hx + ny * hy + nz * hz) / hLen);
@@ -1204,7 +1389,19 @@ export function shadePixel(srcRgba, normal, mapCoord, lights, params = null, fit
                 coneTerm = t * t * (3.0 - 2.0 * t);
             }
 
-            if (coneTerm > 0.0 && l.gobo && l.gobo !== "none") {
+            if (coneTerm > 0.0 && l.gobo === "layer") {
+                // a layer gobo (phase 2): only where its atlas cell is made (the layer exists); else no pattern
+                const rDirX = -dirX, rDirY = -dirY, rDirZ = -dirZ;
+                const zProj = rDirX * sDirX + rDirY * sDirY + rDirZ * sDirZ;
+                if (zProj > 1e-4 && l.goboAtlas && Number.isInteger(l.goboCell)) {
+                    const sinCone = Math.sqrt(Math.max(0.0, 1.0 - cosCone * cosCone));
+                    const invSpan = 1.0 / (zProj * (sinCone / Math.max(1e-4, cosCone)));
+                    const ax = goboLayerAxes(sDirX, sDirY, sDirZ);
+                    const gx = (rDirX * ax[0] + rDirY * ax[1] + rDirZ * ax[2]) * invSpan;
+                    const gy = (rDirX * ax[3] + rDirY * ax[4] + rDirZ * ax[5]) * invSpan;
+                    goboTerm = 0.05 + 0.95 * goboLayerValue(l.goboAtlas, l.goboCell, gx, gy);
+                }
+            } else if (coneTerm > 0.0 && l.gobo && l.gobo !== "none") {
                 const rDirX = -dirX, rDirY = -dirY, rDirZ = -dirZ;
                 const zProj = rDirX * sDirX + rDirY * sDirY + rDirZ * sDirZ;
                 if (zProj > 1e-4) {
@@ -1255,7 +1452,10 @@ export function shadePixel(srcRgba, normal, mapCoord, lights, params = null, fit
     }
 
     const o = origPct / 100.0;
-    const ambient = (Number.isFinite(params?.ambient) ? Number(params?.ambient) : 15) / 100.0;
+    // the Occlusion (phase 2): the added light and the Ambient fill, never the picture's own light (relightAoStrength)
+    const aoT = 1.0 - relightAoStrength(params) * (1.0 - (Number.isFinite(ao) ? ao : 1));
+    lsumR *= aoT; lsumG *= aoT; lsumB *= aoT;
+    const ambient = ((Number.isFinite(params?.ambient) ? Number(params?.ambient) : 15) / 100.0) * aoT;
 
     if (params?.mode === 1) {
         let lmR = lsumR + ambient;
@@ -1600,6 +1800,72 @@ export function relightVisCurrent(vis, lights, depthScale, mapKey, quick) {
 /** The shadow map of a layer whose shadows are at 0: all lit (the shading does not read it then). */
 const LIT_VIS = { data: new Uint8Array([255, 255, 255, 255]), w: 1, h: 1, keys: null, seq: 0, lit: true };
 
+// ---- horizon AO (relight phase 2) -------------------------------------------------------------------------------------
+// The Occlusion slider (`ao`, 0..100; a layer saved without it reads 0, a new one starts at 50): the added light and the
+// Ambient fill are darkened where the height field closes a pixel in (creases, corners, the ground beside an object),
+// never the picture's own light, which holds its occlusion already. The map is made at RELIGHT_AO_LONG on its long side
+// (the occlusion is soft, and a full 4096 map costs 16 times as much), from the depth map at that size, and read through
+// the same edge snap as the shadows, so it stays on its side of a depth edge.
+
+/** The AO map's long side at most. */
+export const RELIGHT_AO_LONG = 1024;
+
+/** A relight layer's Occlusion as a fraction (0 when unset: a layer saved before phase 2 keeps its look). */
+export function relightAoStrength(params) {
+    const v = Number(params?.ao);
+    return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) / 100 : 0;
+}
+
+/** What the AO map of `map` at relief `depthScale` is made with: its size, the height scale and radius in its pixels. */
+export function relightAoArgs(map, depthScale) {
+    const long = Math.max(1, map.w, map.h), k = Math.min(1, RELIGHT_AO_LONG / long);
+    const w = Math.max(1, Math.round(map.w * k)), h = Math.max(1, Math.round(map.h * k));
+    const aoLong = Math.max(w, h);
+    return { w, h, scale: (depthScale / 100) * aoLong, radius: Math.max(2, 0.04 * aoLong), dirs: 8, steps: 12 };
+}
+
+/** The depth map at the AO map's size (nearest, as the quick march's): the map's own data when it is that size. */
+export function relightAoDepth(map, w, h) {
+    if (map.w === w && map.h === h) return map.data;
+    const dst = new Uint16Array(w * h);
+    for (let dy = 0; dy < h; dy++) {
+        const sRow = Math.min(map.h - 1, Math.floor(((dy + 0.5) / h) * map.h)) * map.w, dRow = dy * w;
+        for (let dx = 0; dx < w; dx++) dst[dRow + dx] = map.data[sRow + Math.min(map.w - 1, Math.floor(((dx + 0.5) / w) * map.w))];
+    }
+    return dst;
+}
+
+/** The key an AO map is made under: the depth map's data and place, and the relief. */
+export function relightAoKey(map, depthScale) {
+    return `${relightMapKey(map)}:${depthScale}`;
+}
+
+/** The kernel's u8 answer as the RGBA8 texture the shader and the CPU twin read (R = G = B = A = the value). */
+export function aoToRgba(u8) {
+    const out = new Uint8Array(u8.length * 4);
+    for (let i = 0; i < u8.length; i++) { const v = u8[i], j = i * 4; out[j] = v; out[j + 1] = v; out[j + 2] = v; out[j + 3] = v; }
+    return out;
+}
+
+/** The AO map `map` at relief `depthScale` (a pure function of them: what the worker job computes too). */
+export function computeRelightAo(map, depthScale) {
+    const a = relightAoArgs(map, depthScale);
+    const u8 = horizonAo(relightAoDepth(map, a.w, a.h), a.w, a.h, a.scale, a.radius, a.dirs, a.steps);
+    return { data: aoToRgba(u8), w: a.w, h: a.h, key: relightAoKey(map, depthScale) };
+}
+
+/**
+ * The AO map the shading reads: the layer's when made for the depth map and relief as they are; for the view a map made
+ * before (the relief slider moved, the new one is on its way) rather than none; null when the layer's Occlusion is 0 or
+ * there is none yet (a run's CPU twin then makes it, `applyRelight`).
+ */
+export function pickAo(cache, info, params, map) {
+    if (!(relightAoStrength(params) > 0) || !map) return null;
+    const ao = cache && cache.ao && cache.ao.data ? cache.ao : null;
+    if (ao && ao.key === relightAoKey(map, relightDepthScale(params))) return ao;
+    return info?.forRun ? null : ao;
+}
+
 /**
  * The shadow map the shading reads (docs/PLAN_RELIGHT_FIXES.md F2.5). The full map when it was computed for the current
  * lights. A run (`info.forRun`) never reads the quick one: it reads the full map, which its reader waited for
@@ -1695,8 +1961,22 @@ export function applyRelight(src, params, info = {}) {
         visData = vd;
     }
 
+    // the AO map (phase 2): the layer's, else made here once (and kept on the layer, as the worker job would)
+    let aoObj = pickAo(cache, info, p, map);
+    if (!aoObj && relightAoStrength(p) > 0) {
+        aoObj = computeRelightAo(map, relightDepthScale(p));
+        if (cache) cache.ao = aoObj;
+    }
+    const aoData = aoObj ? aoObj.data : null, aoW = aoObj ? aoObj.w : 1, aoH = aoObj ? aoObj.h : 1;
+    const scaleAoX = aoW / map.w, scaleAoY = aoH / map.h;
+
     const fit = (info && (info.wholeStats?.fit || info.stats?.fit || cache?.fit)) || { l0: [0, 0, 1], ka: 1.0, kd: 0.0 };
-    const mappedLights = lightsList.map((l) => ({ ...l, ...lightToMap(l, map, { depth_scale: depthScale }), rgbLin: kelvinToRgb(l.color) }));
+    const goboAtlas = cache && cache.gobo && cache.gobo.data ? cache.gobo : null;
+    const cam = relightPerspOf(p, info);
+    const mappedLights = lightsList.map((l, i) => ({
+        ...l, ...(cam ? lightToCamera(l, map, cam, { depth_scale: depthScale }) : lightToMap(l, map, { depth_scale: depthScale })), rgbLin: kelvinToRgb(l.color),
+        ...(l && l.gobo === "layer" && goboAtlas && goboAtlas.cells && goboAtlas.cells[i] ? { goboAtlas, goboCell: i } : {}),
+    }));
     const scaleVisX = visW / map.w;
     const scaleVisY = visH / map.h;
     // SP6: the surface maps at each pixel's centre, as Deep paint samples them (inpaint_surfacefx.js)
@@ -1724,6 +2004,7 @@ export function applyRelight(src, params, info = {}) {
             const far = snapField(map, guide, mx, my, sr / 255.0, sg / 255.0, sb / 255.0, sigmaR, tau);
             let nRgba = sampleRgbaBilinear(normalsData, map.w, map.h, mx, my);
             let vRgba = sampleRgbaBilinear(visData, visW, visH, mx * scaleVisX, my * scaleVisY);
+            let aoV = aoData ? sampleRgbaBilinear(aoData, aoW, aoH, mx * scaleAoX, my * scaleAoY)[0] : 255;
 
             if (sigmaR > 0 && guide) {
                 const qx = mx - 0.5;
@@ -1747,7 +2028,7 @@ export function applyRelight(src, params, info = {}) {
                     const gh = guide.h || map.h;
                     let sw = 0.0;
                     let sdN0 = 0.0, sdN1 = 0.0, sdN2 = 0.0, sdN3 = 0.0;
-                    let sdV0 = 0.0, sdV1 = 0.0, sdV2 = 0.0, sdV3 = 0.0;
+                    let sdV0 = 0.0, sdV1 = 0.0, sdV2 = 0.0, sdV3 = 0.0, sdA = 0.0;
                     const inv = 0.5 / (sigmaR * sigmaR);
 
                     for (let j = -1; j <= 2; j++) {
@@ -1780,6 +2061,11 @@ export function applyRelight(src, params, info = {}) {
                             sdV1 += w * visData[offVis + 1];
                             sdV2 += w * visData[offVis + 2];
                             sdV3 += w * visData[offVis + 3];
+                            if (aoData) {
+                                const clpAx = Math.max(0, Math.min(aoW - 1, Math.floor(pX * scaleAoX)));
+                                const clpAy = Math.max(0, Math.min(aoH - 1, Math.floor(pY * scaleAoY)));
+                                sdA += w * aoData[(clpAy * aoW + clpAx) * 4];
+                            }
                         }
                     }
 
@@ -1797,6 +2083,7 @@ export function applyRelight(src, params, info = {}) {
                             vRgba[2] + (sdV2 * invSw - vRgba[2]) * k,
                             vRgba[3] + (sdV3 * invSw - vRgba[3]) * k,
                         ];
+                        if (aoData) aoV += (sdA * invSw - aoV) * k;
                     }
                 }
             }
@@ -1817,7 +2104,15 @@ export function applyRelight(src, params, info = {}) {
                 rgb16Bilinear(RM.data, RM.w, RM.h, msR[0] * px_x + msR[2] * py + msR[4], msR[1] * px_x + msR[3] * py + msR[5], surf.r);
                 surf.s[0] *= sScaleS; surf.s[1] *= sScaleS; surf.s[2] *= sScaleS;
             }
-            const outRgba = shadePixel([sr, sg, sb, sa], [nx, ny, nz], [mx, my, (1.0 - far) * scaleZ], mappedLights, p, fit, vVals, surf);
+            /** @type {[number, number, number]} */
+            let pos = [mx, my, (1.0 - far) * scaleZ];
+            let view = null;
+            if (cam) {
+                pos = cameraPoint(cam, mx, my, far);
+                const vl = Math.hypot(pos[0], pos[1], pos[2]) || 1;
+                view = [-pos[0] / vl, -pos[1] / vl, -pos[2] / vl];
+            }
+            const outRgba = shadePixel([sr, sg, sb, sa], [nx, ny, nz], pos, mappedLights, p, fit, vVals, surf, aoV / 255.0, view);
             px[idx] = outRgba[0];
             px[idx + 1] = outRgba[1];
             px[idx + 2] = outRgba[2];
@@ -1829,6 +2124,7 @@ export function applyRelight(src, params, info = {}) {
 }
 
 const RELIGHT_GLSL = `
+#define RELIGHT_GOBO_CELL ${RELIGHT_GOBO_CELL}
 float w_sstep(float a, float b, float x) {
     if (b <= a) return x >= b ? 1.0 : 0.0;
     float t = clamp((x - a) / (b - a), 0.0, 1.0);
@@ -1853,6 +2149,7 @@ float rl_linearToSrgb(float c) {
 vec3 rl_linearToSrgb(vec3 c) {
     return vec3(rl_linearToSrgb(c.r), rl_linearToSrgb(c.g), rl_linearToSrgb(c.b));
 }
+vec3 rl_view = vec3(0.0, 0.0, 1.0);   // towards the viewer: straight up, or back at the camera in perspective
 float rl_shoulder(float base, float x) {
     float k = max(0.8, base);
     if (!(x > k)) return x;
@@ -1885,7 +2182,7 @@ vec3 rl_evalLight(
         vec3 d = l_pos.xyz - mpos;
         float dist = length(d);
         if (dist > 1e-6) dir = d / dist; else dir = vec3(0.0, 0.0, 1.0);
-        float r = max(1.0, l_pos.w);
+        float r = max(1e-6, l_pos.w);   // in metres in perspective
         att = 1.0 / (1.0 + (dist * dist) / (r * r));
     }
 
@@ -1895,7 +2192,7 @@ vec3 rl_evalLight(
 
     float specTerm = 0.0;
     if (l_spec > 0.0 && dotNL > 0.0) {
-        vec3 h = normalize(dir + vec3(0.0, 0.0, 1.0));
+        vec3 h = normalize(dir + rl_view);
         float ndh = max(0.0, dot(normal, h));
         float power = 16.0 + 48.0 * l_spec;
         specTerm = l_spec * pow(ndh, power);
@@ -1932,7 +2229,22 @@ vec3 rl_evalLight(
                 float gx = dot(rDir, uAxis) * invSpan;
                 float gy = dot(rDir, vAxis) * invSpan;
 
-                if (gobo_type < 1.5) {
+                if (gobo_type > 4.5) {
+                    // a layer gobo (phase 2): the picture's axes (goboLayerAxes), the cell gobo_type - 5 of the atlas
+                    vec3 uL = vec3(1.0, 0.0, 0.0) - sDir * sDir.x;
+                    if (length(uL) < 1e-4) uL = vec3(0.0, 1.0, 0.0) - sDir * sDir.y;
+                    uL = normalize(uL);
+                    vec3 vL = cross(uL, sDir);
+                    vec2 g = vec2(dot(rDir, uL), dot(rDir, vL)) * invSpan;
+                    float val = 0.0;
+                    if (abs(g.x) <= 1.0 && abs(g.y) <= 1.0) {
+                        float cell = gobo_type - 5.0;
+                        float C = float(RELIGHT_GOBO_CELL);
+                        vec2 pc = clamp((g * 0.5 + 0.5) * C, vec2(0.5), vec2(C - 0.5)) + vec2(mod(cell, 2.0), floor(cell / 2.0)) * C;
+                        val = texture(u_aux, (pc + vec2(0.0, u_auxAo.w)) / vec2(textureSize(u_aux, 0))).r;
+                    }
+                    goboTerm = 0.05 + 0.95 * val;
+                } else if (gobo_type < 1.5) {
                     float s = sin(gy * 16.0);
                     float w = clamp((s + 0.3) / 0.6, 0.0, 1.0);
                     goboTerm = 0.05 + 0.95 * (w * w * (3.0 - 2.0 * w));
@@ -1967,12 +2279,15 @@ vec4 shade(vec4 c, vec2 uv) {
 
     ivec2 normSize = textureSize(u_normals, 0);
     ivec2 visSize = textureSize(u_vis, 0);
+    ivec2 aoSize = ivec2(u_auxAo.xy);   // 0 x 0 without an AO map (relightAux: its part of u_aux)
+    float ao = 1.0;
 
     if (normSize.x > 1 && normSize.y > 1) {
         vec2 suv_map = mpx / vec2(normSize);
         vec4 nTex = texture(u_normals, suv_map);
         vec2 suv_vis = suv_map;
         vec4 vTex = visSize.x > 1 ? texture(u_vis, suv_vis) : vec4(1.0);
+        float aTex = aoSize.x > 0 ? texture(u_aux, clamp(suv_map * vec2(aoSize), vec2(0.5), vec2(aoSize) - 0.5) / vec2(textureSize(u_aux, 0))).r : 1.0;
 
         if (u_snap.x > 0.0) {
             vec2 q = mpx - 0.5;
@@ -1990,6 +2305,7 @@ vec4 shade(vec4 c, vec2 uv) {
                 float sw = 0.0;
                 vec4 sdN = vec4(0.0);
                 vec4 sdV = vec4(0.0);
+                float sdA = 0.0;
                 float inv = 0.5 / (u_snap.x * u_snap.x);
                 for (int j = -1; j <= 2; j++) {
                     for (int i = -1; i <= 2; i++) {
@@ -2002,11 +2318,16 @@ vec4 shade(vec4 c, vec2 uv) {
                         ivec2 clpV = clamp(ivec2(floor(vec2(p) * (vec2(visSize) / vec2(normSize)))), ivec2(0), visSize - 1);
                         sdN += w * texelFetch(u_normals, clpN, 0);
                         sdV += w * texelFetch(u_vis, clpV, 0);
+                        if (aoSize.x > 0) {
+                            ivec2 clpA = clamp(ivec2(floor(vec2(p) * (vec2(aoSize) / vec2(normSize)))), ivec2(0), aoSize - 1);
+                            sdA += w * texelFetch(u_aux, clpA, 0).r;
+                        }
                     }
                 }
                 if (sw > 1e-6) {
                     nTex = mix(nTex, sdN / sw, k);
                     vTex = mix(vTex, sdV / sw, k);
+                    if (aoSize.x > 0) aTex = mix(aTex, sdA / sw, k);
                 }
             }
         }
@@ -2015,6 +2336,7 @@ vec4 shade(vec4 c, vec2 uv) {
         float nLen = length(nRaw);
         normal = nLen > 1e-5 ? nRaw / nLen : vec3(0.0, 0.0, 1.0);
         vis = vTex;
+        ao = aTex;
     }
     if (u_mnOn == 1) {
         // MoGe-2's normal (SP6): its frame into the depth map's, z towards the viewer
@@ -2034,6 +2356,13 @@ vec4 shade(vec4 c, vec2 uv) {
     }
 
     vec3 mpos = vec3(mpx.x, mpx.y, (1.0 - far) * u_depth_scale);
+    rl_view = vec3(0.0, 0.0, 1.0);
+    if (u_cam2.y > 0.5) {
+        // perspective (cameraPoint): Z from the fitted line, the pixel's ray through the camera's normalised coordinates
+        float Z = 1.0 / max(u_cam1.z + u_cam1.w * far, u_cam2.x);
+        mpos = vec3((dot(u_cam0.xy, mpx) + u_cam1.x) * Z, (dot(u_cam0.zw, mpx) + u_cam1.y) * Z, -Z);
+        rl_view = normalize(-mpos);
+    }
 
     vec3 pLin = rl_srgbToLinear(c.rgb);
 
@@ -2073,14 +2402,19 @@ vec4 shade(vec4 c, vec2 uv) {
     lsum += rl_evalLight(u_l2_pos, u_l2_col, u_l2_cone, u_l2_edge, u_lkind.z, u_lmask.z, u_lspec.z, u_lgobo.z, vis.b, normal, mpos);
     lsum += rl_evalLight(u_l3_pos, u_l3_col, u_l3_cone, u_l3_edge, u_lkind.w, u_lmask.w, u_lspec.w, u_lgobo.w, vis.a, normal, mpos);
 
+    // the Occlusion (phase 2): the added light and the Ambient fill (shadePixel's aoT)
+    float aoT = 1.0 - u_auxAo.z * (1.0 - ao);
+    lsum *= aoT;
+    float amb = u_ambient * aoT;
+
     if (u_mode == 1) {
-        vec3 lm = lsum + vec3(u_ambient);
+        vec3 lm = lsum + vec3(amb);
         return vec4(rl_linearToSrgb(lm), 1.0);
     }
 
-    vec3 added = fLin * (vec3((1.0 - u_original) * u_ambient) + lsum);
+    vec3 added = fLin * (vec3((1.0 - u_original) * amb) + lsum);
     vec3 outLin = keepLin + added;
-    vec3 baseLin = min(vec3(1.0), keepLin + fLin * ((1.0 - u_original) * u_ambient));
+    vec3 baseLin = min(vec3(1.0), keepLin + fLin * ((1.0 - u_original) * amb));
     outLin = vec3(rl_shoulder(baseLin.r, outLin.r), rl_shoulder(baseLin.g, outLin.g), rl_shoulder(baseLin.b, outLin.b));
 
     return vec4(rl_linearToSrgb(outLin), c.a);
@@ -2100,6 +2434,11 @@ export function registerRelightGL() {
             u_snap: "vec2",
             u_normals: "sampler2D",
             u_vis: "sampler2D",
+            u_aux: "sampler2D",
+            u_auxAo: "vec4",
+            u_cam0: "vec4",
+            u_cam1: "vec4",
+            u_cam2: "vec2",
             u_fit: "vec4",
             u_kd: "float",
             u_l0_pos: "vec4",
@@ -2166,6 +2505,8 @@ export function registerRelightGL() {
                 key: visObj.lit ? "relight:lit" : (isQuick ? "relight:vq:" : "relight:v:") + (visObj.seq || 0) + ":" + (visObj.keys ? visObj.keys.join("_") : ""),
             } : DUMMY_VIS;
 
+            const aoObj = pickAo(cache, info, p, map);
+
             const fit = (info && (info.wholeStats?.fit || info.stats?.fit || cache?.fit)) || { l0: [0, 0, 1], ka: 1.0, kd: 0.0 };
             const depthScaleMap = (depthScale / 100.0) * (map ? Math.max(map.w, map.h) : 1024);
             const lPositions = [];
@@ -2177,11 +2518,15 @@ export function registerRelightGL() {
             const lSpecs = [0, 0, 0, 0];
             const lGobos = [0, 0, 0, 0];
             const GOBOS = { none: 0, blinds: 1, window: 2, leaves: 3, stripes: 4 };
+            // a layer gobo is 5 + its cell, where the atlas holds the cell; else no pattern
+            const goboAtlas = cache && cache.gobo && cache.gobo.data ? cache.gobo : null;
+            const aux = relightAux(cache, aoObj, goboAtlas);
+            const cam = relightPerspOf(p, info);
 
             for (let i = 0; i < 4; i++) {
                 const l = lightsList[i];
                 if (l && l.on) {
-                    const lm = lightToMap(l, map, { depth_scale: depthScale });
+                    const lm = cam ? lightToCamera(l, map, cam, { depth_scale: depthScale }) : lightToMap(l, map, { depth_scale: depthScale });
                     const lx = lm.mx, ly = lm.my, lz = lm.mz;
                     const rInMap = lm.rangeInMapPixels;
                     lPositions.push([lx, ly, lz, rInMap]);
@@ -2212,7 +2557,7 @@ export function registerRelightGL() {
                     const shadowsStrength = (Number.isFinite(p.shadows) ? Number(p.shadows) : 60) / 100.0;
                     lMasks[i] = shadowsStrength;
                     lSpecs[i] = (Number.isFinite(l.specular) ? Number(l.specular) : 0) / 100.0;
-                    lGobos[i] = GOBOS[l.gobo] || 0;
+                    lGobos[i] = l.gobo === "layer" ? (goboAtlas && goboAtlas.cells && goboAtlas.cells[i] ? 5 + i : 0) : (GOBOS[l.gobo] || 0);
                 } else {
                     lPositions.push([0, 0, 0, 1]);
                     lColors.push([0, 0, 0, 0]);
@@ -2243,6 +2588,11 @@ export function registerRelightGL() {
                 u_snap: snap,
                 u_normals: normalsSampler,
                 u_vis: visSampler,
+                u_aux: aux ? { data: aux.data, width: aux.w, height: aux.h, channels: 4, linear: true, static: true, key: "relight:aux:" + aux.key } : DUMMY_VIS,
+                u_auxAo: [aoObj ? aoObj.w : 0, aoObj ? aoObj.h : 0, aoObj ? relightAoStrength(p) : 0, aux ? aux.goboY : 0],
+                u_cam0: cam ? cam.M : [0, 0, 0, 0],
+                u_cam1: cam ? [cam.o[0], cam.o[1], cam.alpha, cam.beta] : [0, 0, 0, 0],
+                u_cam2: cam ? [1 / cam.zmax, 1] : [0, 0],
                 u_fit: [fit.l0[0], fit.l0[1], fit.l0[2], fit.ka],
                 u_kd: fit.kd,
                 u_l0_pos: lPositions[0],

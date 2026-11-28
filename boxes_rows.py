@@ -424,6 +424,90 @@ def elements_core(boxes):
     return out
 
 
+# ---- Ming Image's caption (main's captionMing) ------------------------------------------------------------------------
+# Ming Image takes the boxes as its own JSON caption, the whole prompt, in the shape Comfy's templates write
+# (image_ming_image_01_design_image_edit's "Ideogram JSON to Ming Caption" subgraph): { canvas_settings: { aspect_ratio,
+# ambient_lighting, image_style }, layers: [...] }, the layers from the background up, each { description, coordinates:
+# "cx: 0.500, cy: 0.500, w: 1.000, h: 1.000" (the box's centre and size in fractions of the frame),
+# hierarchy_and_relation, color_specs }. The first layer is the whole canvas with the prompt; a Text box's layer opens
+# with its words. New and Text boxes go, Keep boxes with a description at their source; Move, Remove and From have no
+# counterpart and stay out with a note. The node writes the edit's words (a new picture's plan holds no Keep box).
+
+MING_BASE = {"coordinates": "cx: 0.500, cy: 0.500, w: 1.000, h: 1.000",
+             "hierarchy_and_relation": "Base layer: fills the whole canvas, behind every other layer."}
+MING_ABOVE = "Sits above the layers listed before it."
+
+
+def js_fixed3(x):
+    """``x.toFixed(3)`` for 0 <= x <= 1: the exact double rounded half up at the third place (Python's ``%.3f`` rounds
+    an exact tie such as 0.0625 to even)."""
+    from decimal import Decimal, ROUND_HALF_UP
+    return str(Decimal(x).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
+
+
+def coords_ming(rect):
+    """A rectangle in fractions ([l, t, r, b]) as Ming's coordinates string, held inside the frame."""
+    def c(v):
+        return max(0, min(1, v))
+    l, t, r, b = (c(v) for v in rect)
+    return f"cx: {js_fixed3((l + r) / 2)}, cy: {js_fixed3((t + b) / 2)}, w: {js_fixed3(r - l)}, h: {js_fixed3(b - t)}"
+
+
+def aspect_ming(w, h):
+    """``"3:4, 896 × 1152 px"`` for a frame of ``w`` x ``h``, or "" without a size."""
+    if not (_is_num(w) and _is_num(h)):
+        return ""
+    W, H = js_round(w) if w >= 0 else 0, js_round(h) if h >= 0 else 0
+    if not (W > 0 and H > 0):
+        return ""
+    g = math.gcd(W, H)
+    return f"{W // g}:{H // g}, {W} × {H} px"
+
+
+def _places_ming(b, text):
+    return b["kind"] == "new" or (b["kind"] == "keep" and not text)
+
+
+def _kind_word(b):
+    return "From reference" if b["kind"] == "from" else b["kind"][:1].upper() + b["kind"][1:]
+
+
+def caption_ming(prompt, boxes, size, text=False):
+    """Ming Image's caption of ``boxes`` (fractions of the frame, ``size`` = (w, h) its pixels): ``{"prompt", "rows",
+    "notes"}``. The prompt is the base layer's description; the boxes it places are the layers above it, in order. No
+    layer left: the prompt as written and no rows. Raises BoxError as main refuses."""
+    boxes = check_boxes(boxes)
+    left = [b for b in boxes if not _places_ming(b, text)]
+    blank = [b for b in boxes if _places_ming(b, text) and b["kind"] == "keep" and not fold(b.get("desc"))]
+    placed = [b for b in boxes if _places_ming(b, text) and b not in blank]
+    notes = []
+    if left:
+        one = len(left) == 1
+        which = ", ".join(f"{b['id']} ({_kind_word(b)})" for b in left)
+        notes.append(f"{'Box' if one else 'Boxes'} {which} {'was' if one else 'were'} not sent: Ming Image places New and Text boxes{' on a new image' if text else ' and Keep boxes'} only.")
+    if blank:
+        one = len(blank) == 1
+        notes.append(f"{'Keep box' if one else 'Keep boxes'} {', '.join(b['id'] for b in blank)} {'was' if one else 'were'} not sent: Ming Image's caption describes every layer, and {'it has' if one else 'they have'} no description.")
+    layers = []
+    for b in placed:
+        desc = fold(b.get("desc"))
+        words = f'Text layer reading "{fold(b["text"])}". ' if b["kind"] == "new" and b.get("text") is not None else ""
+        layers.append({"description": js_trim(words + desc), "coordinates": coords_ming(b["src"] if b["kind"] == "keep" else b["rect"]),
+                       "hierarchy_and_relation": MING_ABOVE, "color_specs": []})
+    if not layers:
+        return {"prompt": "" if prompt is None else str(prompt), "rows": [], "notes": notes}
+    bare = bare_note([b["id"] for b in placed if b["kind"] == "new" and b.get("text") is None and not fold(b.get("desc"))])
+    if bare:
+        notes.append(bare)
+    high = one_line(prompt)
+    if not high:
+        notes.append("The prompt is empty: Ming Image takes it as the whole picture's description, so only the boxes say what to draw.")
+    base = {"description": high, **MING_BASE, "color_specs": []}
+    w, h = size if isinstance(size, (list, tuple)) and len(size) == 2 else (None, None)
+    caption = {"canvas_settings": {"aspect_ratio": aspect_ming(w, h), "ambient_lighting": "", "image_style": ""}, "layers": [base] + layers}
+    return {"prompt": dumps(caption), "rows": layers, "notes": notes}
+
+
 # ---- the node's side: the editor's boxes measured against the crop run() built ---------------------------------------
 # While the editor's Boxes switch is on (gen.boxes), canvas_state carries the boxes in document pixels:
 #   {"id", "kind", "rect": [l, t, r, b],
@@ -561,82 +645,14 @@ def node_outputs(state, prompt, frame, crop_size, original=False, loaded=(), fit
     left out with a note, anything else gives the plain prompt, no elements and the note "Boxes were not written: ..".
     """
     plain = "" if prompt is None else str(prompt)
-    gen = state.get("gen") if isinstance(state, dict) else None
-    if not (isinstance(gen, dict) and gen.get("boxes")):
-        return plain, [], []
-    notes = []
     try:
-        raw = state.get("boxes")
-        if raw is not None and not isinstance(raw, list):
-            raise BoxError("the canvas state's boxes are not a list")
-        if raw is not None and not raw:
-            # the document holds boxes, none of which could go (the editor said why in its status line): never S1
+        m = _measure(state, plain, frame, crop_size, original, loaded, fit, selection, fill)
+        if m is None:
             return plain, [], []
-        if raw is None:
-            if not selection:
-                return plain, [], []
-            sid = state.get("selectionBoxId")
-            raw = [{"id": sid if isinstance(sid, str) and BOX_ID.match(sid) else "edit_1", "kind": "new",
-                    "rect": list(selection), "desc": fold(plain)}]
-        o = 1 if original else 0
-        names, slots = {}, {}
-        for k, (j, w, h) in enumerate(loaded):
-            slots[int(j)] = (k, w, h)
-            names[k] = f"ref_image_{1 + o + k}"
-        # an @img token names a reference layer as the editor labels it (referenceLabels, in the order of references):
-        # in the rows and the caption it is the picture's name FLUX 3 reads, "image n" (the crop is image 1)
-        labels = state.get("referenceLabels")
-        labels = [x if isinstance(x, str) else None for x in labels] if isinstance(labels, list) else []
-
-        def picture_words(text, who=None):
-            def sub(m):
-                lab = "img" + m.group(1)
-                j = labels.index(lab) if lab in labels else None
-                if j is not None and j in slots:
-                    return f"image {2 + o + slots[j][0]}"
-                if who is not None:
-                    notes.append(f"{who}: its description names @{lab}, which is not a reference picture of this run.")
-                return m.group(0)
-            return _TOKEN.sub(sub, text)
-
-        boxes, used = [], set()
-        for i, b in enumerate(raw):
-            err = check_payload_box(b, i)
-            if err:
-                notes.append(f"{err}, so the box was not sent.")
-                continue
-            who, kind = f"Box {b['id']}", b["kind"]
-            src = ref = None
-            if kind == "from":
-                j = int(b["ref"])
-                if j not in slots:
-                    notes.append(f"{who}: its reference layer (reference {j + 1} of the run) was not loaded, so the box was not sent.")
-                    continue
-                ref, w, h = slots[j]
-                src = fit_src(b.get("src") or [0, 0, 1, 1], (w, h), crop_size, fit)
-                if src is None:
-                    notes.append(f"{who}: its source lies outside what the reference fit ({fit}) keeps of the picture, so the box was not sent.")
-                    continue
-            elif kind != "new":
-                src = to_frame(b["src"], frame)
-                if src is None:
-                    notes.append(f"{who}: its source lies outside the crop, so the box was not sent.")
-                    continue
-            rect = to_frame(b["rect"], frame)
-            if rect is None:
-                notes.append(f"{who} lies outside the crop and was not sent.")
-                continue
-            if fill and selection and kind in ("keep", "move", "remove") and _overlaps(b["src"], selection):
-                notes.append(f"{who}: its source lies in the selection, which the crop shows filled: the model sees the fill there, not the picture.")
-            bid = _free_id(b["id"], used)
-            used.add(bid)
-            box = {"id": bid, "kind": kind, "rect": rect, "src": src, "ref": ref, "desc": fold(picture_words(fold(b.get("desc")), who))}
-            if b.get("text") is not None:
-                box["text"] = fold(b["text"])
-            boxes.append(box)
+        said, boxes, names, notes = m
         if not boxes:
             return plain, [], notes
-        a = apply_boxes(picture_words(plain), boxes, "ref_image_0", names)
+        a = apply_boxes(said, boxes, "ref_image_0", names)
         notes.extend(a["notes"])
         W, H = crop_size
         small = small_note([b["id"] for b in boxes if b["kind"] in ("new", "from", "move")
@@ -645,10 +661,108 @@ def node_outputs(state, prompt, frame, crop_size, original=False, loaded=(), fit
             notes.append(small)
         if len(a["prompt"]) > FLUX3_MAX_PROMPT:
             notes.append(f"The prompt with the box rows is {len(a['prompt'])} characters long: Flux 3 Image refuses more than {FLUX3_MAX_PROMPT}.")
-        pictures = 1 + o + len(loaded)
+        pictures = 1 + (1 if original else 0) + len(loaded)
         if pictures > FLUX3_MAX_IMAGES:
             notes.append(f"crop_image holds {pictures} pictures: Flux 3 Image takes at most {FLUX3_MAX_IMAGES} and refuses the run.")
         return a["prompt"], elements_core(boxes), notes
     except Exception as err:   # never fail the queued prompt from the box path
-        notes.append(f"Boxes were not written: {err}")
-        return plain, [], notes
+        return plain, [], [f"Boxes were not written: {err}"]
+
+
+def ming_output(state, prompt, frame, crop_size, original=False, loaded=(), fit="pad", selection=None, fill=False):
+    """The node's ming_caption output and its notes: ``(caption, notes)``. The boxes measured as node_outputs measures
+    them (the same arguments), written as Ming Image's caption (caption_ming) at the crop's size. The plain prompt while
+    the switch is off, without a box, or when none is left; never raises."""
+    plain = "" if prompt is None else str(prompt)
+    try:
+        m = _measure(state, plain, frame, crop_size, original, loaded, fit, selection, fill)
+        if m is None:
+            return plain, []
+        said, boxes, _names, notes = m
+        if not boxes:
+            return plain, notes
+        c = caption_ming(said, boxes, crop_size)
+        notes.extend(c["notes"])
+        return (c["prompt"] if c["rows"] else plain), notes
+    except Exception as err:
+        return plain, [f"Boxes were not written: {err}"]
+
+
+def _measure(state, plain, frame, crop_size, original, loaded, fit, selection, fill):
+    """The editor's boxes measured against the crop: ``(prompt, boxes, names, notes)``, the prompt with its @img tokens
+    as the pictures' names, the boxes in the request's shape (fractions of the frame; a box that fails a check left out
+    with a note), ``names`` a From box's ref -> its picture's name; or None for the plain prompt (the switch off, or no
+    box and no selection). Raises on anything else (the callers give the plain prompt with a note)."""
+    gen = state.get("gen") if isinstance(state, dict) else None
+    if not (isinstance(gen, dict) and gen.get("boxes")):
+        return None
+    notes = []
+    raw = state.get("boxes")
+    if raw is not None and not isinstance(raw, list):
+        raise BoxError("the canvas state's boxes are not a list")
+    if raw is not None and not raw:
+        # the document holds boxes, none of which could go (the editor said why in its status line): never S1
+        return None
+    if raw is None:
+        if not selection:
+            return None
+        sid = state.get("selectionBoxId")
+        raw = [{"id": sid if isinstance(sid, str) and BOX_ID.match(sid) else "edit_1", "kind": "new",
+                "rect": list(selection), "desc": fold(plain)}]
+    o = 1 if original else 0
+    names, slots = {}, {}
+    for k, (j, w, h) in enumerate(loaded):
+        slots[int(j)] = (k, w, h)
+        names[k] = f"ref_image_{1 + o + k}"
+    # an @img token names a reference layer as the editor labels it (referenceLabels, in the order of references):
+    # in the rows and the caption it is the picture's name the model reads, "image n" (the crop is image 1)
+    labels = state.get("referenceLabels")
+    labels = [x if isinstance(x, str) else None for x in labels] if isinstance(labels, list) else []
+
+    def picture_words(text, who=None):
+        def sub(m):
+            lab = "img" + m.group(1)
+            j = labels.index(lab) if lab in labels else None
+            if j is not None and j in slots:
+                return f"image {2 + o + slots[j][0]}"
+            if who is not None:
+                notes.append(f"{who}: its description names @{lab}, which is not a reference picture of this run.")
+            return m.group(0)
+        return _TOKEN.sub(sub, text)
+
+    boxes, used = [], set()
+    for i, b in enumerate(raw):
+        err = check_payload_box(b, i)
+        if err:
+            notes.append(f"{err}, so the box was not sent.")
+            continue
+        who, kind = f"Box {b['id']}", b["kind"]
+        src = ref = None
+        if kind == "from":
+            j = int(b["ref"])
+            if j not in slots:
+                notes.append(f"{who}: its reference layer (reference {j + 1} of the run) was not loaded, so the box was not sent.")
+                continue
+            ref, w, h = slots[j]
+            src = fit_src(b.get("src") or [0, 0, 1, 1], (w, h), crop_size, fit)
+            if src is None:
+                notes.append(f"{who}: its source lies outside what the reference fit ({fit}) keeps of the picture, so the box was not sent.")
+                continue
+        elif kind != "new":
+            src = to_frame(b["src"], frame)
+            if src is None:
+                notes.append(f"{who}: its source lies outside the crop, so the box was not sent.")
+                continue
+        rect = to_frame(b["rect"], frame)
+        if rect is None:
+            notes.append(f"{who} lies outside the crop and was not sent.")
+            continue
+        if fill and selection and kind in ("keep", "move", "remove") and _overlaps(b["src"], selection):
+            notes.append(f"{who}: its source lies in the selection, which the crop shows filled: the model sees the fill there, not the picture.")
+        bid = _free_id(b["id"], used)
+        used.add(bid)
+        box = {"id": bid, "kind": kind, "rect": rect, "src": src, "ref": ref, "desc": fold(picture_words(fold(b.get("desc")), who))}
+        if b.get("text") is not None:
+            box["text"] = fold(b["text"])
+        boxes.append(box)
+    return picture_words(plain), boxes, names, notes

@@ -781,7 +781,10 @@ export class PanelsPart {
                     window: "Window frame",
                     leaves: "Foliage dappled",
                     stripes: "Vertical bars",
+                    layer: "From a layer",
                 };
+                // a layer gobo's candidates: the document's pixel layers (not a filter layer, not this one)
+                const goboLayers = (this.layers || []).filter((x) => x !== layer && x.kind !== "filter" && x.px);
                 for (const g of SPOT_GOBOS) {
                     const opt = document.createElement("option");
                     opt.value = g;
@@ -792,12 +795,48 @@ export class PanelsPart {
                 goboSel.addEventListener("click", stop);
                 goboSel.addEventListener("keydown", stop);
                 goboSel.addEventListener("change", () => {
+                    if (goboSel.value === "layer" && !goboLayers.length) {
+                        goboSel.value = selLight.gobo || "none";
+                        this.setStatus("A gobo from a layer needs a picture layer: paint the pattern on a layer, or add one, then pick it here.", { error: true });
+                        return;
+                    }
                     this.pushUndo({ kind: "filter", id: layer.id, label: "Relight: Gobo" });
                     selLight.gobo = goboSel.value;
+                    if (selLight.gobo === "layer") {
+                        if (!goboLayers.some((x) => x.id === selLight.gobo_layer)) selLight.gobo_layer = goboLayers[goboLayers.length - 1].id;
+                    } else delete selLight.gobo_layer;
                     this.markFilterChanged(layer);
                     this.renderLayers();
                 });
                 goboRow.appendChild(goboSel);
+                if (selLight.gobo === "layer") {
+                    // which layer: white lets the light through, black and transparent stop it; hide it to see only the light
+                    const goboLayerSel = document.createElement("select");
+                    goboLayerSel.className = "ipc-sel ipc-relight-gobo-layer";
+                    goboLayerSel.title = "The layer the spot projects: white lets the light through, black and transparent stop it. Hide the layer to see only the light.";
+                    for (const x of goboLayers.slice().reverse()) {
+                        const opt = document.createElement("option");
+                        opt.value = x.id;
+                        opt.textContent = x.name || x.id;
+                        goboLayerSel.appendChild(opt);
+                    }
+                    if (!goboLayers.some((x) => x.id === selLight.gobo_layer)) {
+                        const opt = document.createElement("option");
+                        opt.value = selLight.gobo_layer || "";
+                        opt.textContent = "(layer removed)";
+                        goboLayerSel.appendChild(opt);
+                    }
+                    goboLayerSel.value = selLight.gobo_layer || "";
+                    goboLayerSel.addEventListener("click", stop);
+                    goboLayerSel.addEventListener("keydown", stop);
+                    goboLayerSel.addEventListener("change", () => {
+                        this.pushUndo({ kind: "filter", id: layer.id, label: "Relight: Gobo layer" });
+                        selLight.gobo_layer = goboLayerSel.value;
+                        this.markFilterChanged(layer);
+                        this.renderLayers();
+                    });
+                    goboRow.appendChild(goboLayerSel);
+                }
                 controlsBox.appendChild(goboRow);
             }
 

@@ -126,10 +126,12 @@ const ROLES = ["none", "reference", "scribble", "lineart", "depth", "pose", "can
 // backend slot. Outputs that are neither fixed, setting nor tail (e.g. the former
 // reference_images) are removed from loaded workflows. box_prompt: the prompt with FLUX 3's
 // box rows and caption (the plain prompt while the Boxes switch is off); elements: the New and Text boxes in
-// ComfyUI core's bounding-box shape (docs/PLAN_NODE_BOXES.md D2-D4).
+// ComfyUI core's bounding-box shape (docs/PLAN_NODE_BOXES.md D2-D4); ming_caption: the prompt as Ming Image's JSON
+// caption with the boxes as its layers (node 0.4.2, item 78).
 const TAIL_OUTPUTS = [
     { name: "box_prompt", type: "STRING", label: "box_prompt" },
     { name: "elements", type: "ARRAY", label: "elements" },
+    { name: "ming_caption", type: "STRING", label: "ming_caption" },
 ];
 const REF_DEFAULTS = { fit: "pad" };
 const REF_FITS = ["pad", "crop", "stretch"];

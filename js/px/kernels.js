@@ -961,6 +961,23 @@ export function shadowMarch(depth, w, h, scale, light, radius, taps, steps, bias
 }
 
 /**
+ * Horizon-based ambient occlusion on the u16 height field (relight phase 2): the Rust `horizon_ao` where it loaded and
+ * the arguments are within its contract, else the twin (kernels_js.js `horizonAo`, the same bytes).
+ */
+export function horizonAo(depth, w, h, scale, radius, dirs, steps, row0 = 0, rows = h - row0, out = null) {
+    const p = rustPx();
+    if (p) {
+        try {
+            const res = p.horizonAo(depth, w, h, scale, radius, dirs, steps, row0, rows, out);
+            if (res) return res;
+        }
+        catch (err) { if (!recovered(p, err, "horizon_ao")) throw err; }
+        finally { releaseIfLarge(); }
+    }
+    return J.horizonAo(depth, w, h, scale, radius, dirs, steps, row0, rows, out);
+}
+
+/**
  * The flood job (px.js `floodShape`, kernels_js.js its twin): routed by `flood` at the picture's w * h pixels. `use`
  * runs at most once: an error after it ran (or thrown by it) is rethrown, never answered by the twin a second time.
  */

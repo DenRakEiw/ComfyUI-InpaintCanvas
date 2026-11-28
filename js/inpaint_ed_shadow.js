@@ -110,7 +110,7 @@ export class ShadowPart {
      */
     shadowGrid(src, params, maxCells = SHADOW_MAX_CELLS) {
         for (let i = 0; i < 8; i++) {
-            const e = shadowExtent(src.alpha, src.w, src.h, params);
+            const e = shadowExtent(src.alpha, src.w, src.h, params, src.solid || null);
             if (!e) return { grid: null, src };
             if (e.cells <= maxCells || (src.w <= 8 && src.h <= 8)) break;
             src = coarserCoverage(src, Math.max(2, Math.ceil(Math.sqrt(e.cells / maxCells))));
@@ -119,7 +119,7 @@ export class ShadowPart {
         const at = depth ? depthSampler(depth) : null;
         const s = src;
         const depthAt = at ? (gx, gy) => at(s.x0 + (gx + 0.5) / s.sx, s.y0 + (gy + 0.5) / s.sy) : null;
-        return { grid: contactShadow({ alpha: src.alpha, w: src.w, h: src.h, params, depthAt }), src };
+        return { grid: contactShadow({ alpha: src.alpha, w: src.w, h: src.h, params, depthAt, solid: src.solid || null }), src };
     }
 
     /**

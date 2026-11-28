@@ -570,6 +570,19 @@ def _state_from_prompt(prompt, unique_id):
     return state, result_source, result_source_local
 
 
+def _linked_outputs(prompt, unique_id):
+    """The output slots of node ``unique_id`` another node of the queued ``prompt`` reads (an input ``[id, slot]``)."""
+    me, out = str(unique_id), set()
+    for node in (prompt or {}).values():
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        if not isinstance(inputs, dict):
+            continue
+        for v in inputs.values():
+            if isinstance(v, list) and len(v) == 2 and str(v[0]) == me and isinstance(v[1], int) and not isinstance(v[1], bool):
+                out.add(v[1])
+    return out
+
+
 def _selection_bbox(mask, padding):
     """Bounding box of the selection expanded by ``padding``, clamped to the image."""
     h, w = mask.shape
@@ -638,10 +651,10 @@ class InpaintCanvas:
             },
         }
 
-    # Outputs are only ever appended (links are by index): the tail outputs box_prompt and elements come after setting_8,
-    # and the editor's TAIL_OUTPUTS lists them in this order (the frontend shows them after the connected settings).
-    RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "MASK", "STRING", "INT", "INT", "STRING", "IMAGE", "FLOAT", "INT", "STRING", "STRING") + ("*",) * SETTING_SLOTS + ("STRING", "ARRAY")
-    RETURN_NAMES = ("crop_image", "crop_mask", "image", "mask", "stitch_info", "crop_width", "crop_height", "prompt", "control_image", "denoise", "seed", "mode", "negative") + tuple(f"setting_{i}" for i in range(1, SETTING_SLOTS + 1)) + ("box_prompt", "elements")
+    # Outputs are only ever appended (links are by index): the tail outputs box_prompt, elements and ming_caption come
+    # after setting_8, and the editor's TAIL_OUTPUTS lists them in this order (the frontend shows them after the connected settings).
+    RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "MASK", "STRING", "INT", "INT", "STRING", "IMAGE", "FLOAT", "INT", "STRING", "STRING") + ("*",) * SETTING_SLOTS + ("STRING", "ARRAY", "STRING")
+    RETURN_NAMES = ("crop_image", "crop_mask", "image", "mask", "stitch_info", "crop_width", "crop_height", "prompt", "control_image", "denoise", "seed", "mode", "negative") + tuple(f"setting_{i}" for i in range(1, SETTING_SLOTS + 1)) + ("box_prompt", "elements", "ming_caption")
     OUTPUT_TOOLTIPS = (
         "Selected region plus padding, scaled to target_size. Inpaint this. It becomes a batch when there is more to send: the untouched crop after the filled one (Crop option \"Original\" with a fill mode), then every visible reference layer fitted to the crop size (multi-reference editing with Flux.2 / Kontext, which flatten the batch into their image inputs).",
         "Selection mask matching crop_image (grown and feathered when the editor's Feather is auto).",
@@ -659,6 +672,7 @@ class InpaintCanvas:
     ) + tuple("Editor-driven setting: wire it into any widget input (lora_name, ckpt_name, steps, ...) and a matching control appears in the editor. The next free slot shows up once this one is connected." for _ in range(SETTING_SLOTS)) + (
         "The prompt with FLUX 3's box rows: the boxes drawn in the editor (tool X, the Boxes switch on) as a caption and the JSON rows FLUX 3 reads (New, Keep, Move, Remove, From a reference). Wire it into the prompt of a FLUX 3 node, with crop_image whole into its first image. The plain prompt while the Boxes switch is off; with it on and no box, the selection goes as one box.",
         "The New and Text boxes as bounding-box elements, for Flux 3 Image's bounding_boxes on a new image, Create Bounding Boxes or a JSON prompt builder. On an edit, wire box_prompt instead: both at once give the rows twice.",
+        "The prompt as Ming Image's JSON caption: the prompt as the base layer, then a layer per New, Text and Keep box with its centre and size in the crop (Move, Remove and From have no counterpart and are left out). Wire it into the prompt of Ming Image's text encoder (Text Encode Ming Image Edit or CLIP Text Encode) with crop_image as its first image. The plain prompt while the Boxes switch is off; with it on and no box, the selection goes as one box.",
     )
     FUNCTION = "run"
     CATEGORY = "image/inpaint"
@@ -810,22 +824,31 @@ class InpaintCanvas:
         settings = state.get("settings") or {}
         setting_values = tuple(_cast_setting(settings.get(str(i))) for i in range(1, SETTING_SLOTS + 1))
 
-        # FLUX 3's box rows (boxes_rows.py): measured against this crop and this batch, never raising (a box that
-        # cannot be placed is left out with a note; anything else gives the plain prompt)
+        # FLUX 3's box rows and Ming Image's caption (boxes_rows.py): measured against this crop and this batch, never
+        # raising (a box that cannot be placed is left out with a note; anything else gives the plain prompt). The notes
+        # shown are those of the outputs the graph reads: Ming's alone when only ming_caption is wired
         plain_prompt = str(state.get("prompt", "") or "")
+        box_args = dict(original=bool(has_selection and fill_mode != "none" and with_original), loaded=loaded, fit=ref_fit,
+                        selection=(sx0, sy0, sx1, sy1) if has_selection else None, fill=bool(has_selection and fill_mode != "none"))
+        box_frame, box_size = (x0, y0, x1 - x0, y1 - y0), (int(crop.shape[2]), int(crop.shape[1]))
         try:
-            box_prompt, elements, box_notes = boxes_rows.node_outputs(
-                state, plain_prompt, (x0, y0, x1 - x0, y1 - y0), (int(crop.shape[2]), int(crop.shape[1])),
-                original=bool(has_selection and fill_mode != "none" and with_original), loaded=loaded, fit=ref_fit,
-                selection=(sx0, sy0, sx1, sy1) if has_selection else None, fill=bool(has_selection and fill_mode != "none"))
+            box_prompt, elements, box_notes = boxes_rows.node_outputs(state, plain_prompt, box_frame, box_size, **box_args)
         except Exception as err:
             box_prompt, elements, box_notes = plain_prompt, [], [f"Boxes were not written: {err}"]
+        try:
+            ming_caption, ming_notes = boxes_rows.ming_output(state, plain_prompt, box_frame, box_size, **box_args)
+        except Exception as err:
+            ming_caption, ming_notes = plain_prompt, [f"Boxes were not written: {err}"]
+        tail = len(self.RETURN_NAMES) - 3   # box_prompt, elements, ming_caption
+        linked = _linked_outputs(prompt, unique_id)
+        if tail + 2 in linked:
+            box_notes = ming_notes if not ({tail, tail + 1} & linked) else box_notes + [n for n in ming_notes if n not in box_notes]
         for note in box_notes:
             print(f"[Inpaint Canvas] boxes: {note}")
 
         outputs = (crop, crop_mask[None], image, mask[None], stitch_info,
                    int(crop.shape[2]), int(crop.shape[1]), plain_prompt,
-                   control_crop, denoise, seed, mode, str(state.get("negative", "") or "")) + setting_values + (box_prompt, elements)
+                   control_crop, denoise, seed, mode, str(state.get("negative", "") or "")) + setting_values + (box_prompt, elements, ming_caption)
         ui = {"ui": {"inpaint_boxes": list(box_notes)}} if box_notes else {}
 
         if result_source:

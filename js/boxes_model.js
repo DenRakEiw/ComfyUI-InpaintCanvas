@@ -192,14 +192,15 @@ export function cropCheck(boxes, crop, sel) {
 export const bareOf = (boxes) => boxes.filter((b) => b.kind === "new" && b.text == null && !b.desc).map((b) => b.id);
 /**
  * The boxes a run of the recipe leaves out by their kind: Ideogram 4's caption has no Move, Remove or From (main's
- * boxes.js); MOSS-Image's layout (a new picture, written from the Inpaint Canvas node's elements) has New and Text only.
+ * boxes.js), nor has Ming Image's (item 78, the same kinds); MOSS-Image's layout (a new picture, written from the Inpaint Canvas node's elements) has New and Text only.
  */
-export const unplacedOf = (boxes, schema) => (schema === "ideogram4" ? boxes.filter((b) => b.kind === "move" || b.kind === "remove" || b.kind === "from").map((b) => b.id)
+export const unplacedOf = (boxes, schema) => (schema === "ideogram4" || schema === "ming" ? boxes.filter((b) => b.kind === "move" || b.kind === "remove" || b.kind === "from").map((b) => b.id)
     : schema === "moss" ? boxes.filter((b) => b.kind !== "new").map((b) => b.id) : []);
 /** Why a format leaves boxes out, after "Box x_1 does not go with <recipe>: ". */
 const UNPLACED_WHY = {
     ideogram4: "Ideogram 4 places New, Text and Keep boxes only (Keep on an edit).",
     moss: "MOSS-Image makes a new picture and places New and Text boxes only.",
+    ming: "Ming Image places New, Text and Keep boxes only (Keep on an edit).",
 };
 
 const names = (ids) => `${ids.length === 1 ? "Box" : "Boxes"} ${ids.join(", ")}`;

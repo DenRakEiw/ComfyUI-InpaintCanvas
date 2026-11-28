@@ -659,11 +659,56 @@ async function streamChannelDescs(stream, descs, w, h, depth, gray, maskDesc = n
     return index;
 }
 
+/**
+ * How many of a PSD's extra channels Photoshop named in the image resources at `at` .. `end` (1006 alpha names, 1045
+ * their Unicode form, 1053 alpha identifiers): saved selections and spot channels, which the merged transparency never
+ * is. 0 when there are none or the block cannot be read.
+ * @param {Uint8Array} b
+ * @param {number} at
+ * @param {number} end
+ */
+function namedExtraChannels(b, at, end) {
+    const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    let most = 0;
+    try {
+        while (at + 12 <= end) {
+            const id = dv.getUint16(at + 4);
+            const nameLen = b[at + 6];
+            at += 6 + 1 + nameLen;
+            if ((1 + nameLen) & 1) at++;
+            if (at + 4 > end) break;
+            const size = dv.getUint32(at);
+            at += 4;
+            const dEnd = Math.min(end, at + size);
+            let n = 0;
+            if (id === 1006) { for (let p = at; p < dEnd; p += 1 + b[p]) n++; }
+            else if (id === 1045) { for (let p = at; p + 4 <= dEnd; p += 4 + 2 * dv.getUint32(p)) n++; }
+            else if (id === 1053) n = Math.floor(size / 4);
+            if (n > most) most = n;
+            at += size + (size & 1);
+        }
+    } catch (_) { /* a damaged block names nothing */ }
+    return most;
+}
+
+/**
+ * Whether the merged picture's first extra channel is its transparency (item 73, flat-psd-extra-channel-as-transparency):
+ * Photoshop says so with a negative layer count (`mergedAlpha`, null when the file has no layer info). A flat file has
+ * no layer count: there an extra channel is a saved selection when the image resources name it (Photoshop names every
+ * one), and the transparency when they name fewer than there are, so a flat RGBA file of another writer keeps it.
+ */
+function mergedHasAlpha(channels, gray, mergedAlpha, named) {
+    const extra = channels - (gray ? 1 : 3);
+    if (extra <= 0) return false;
+    if (mergedAlpha != null) return mergedAlpha;
+    return named < extra;
+}
+
 /** Validate the merged picture's channels upfront for `readPsdStream`, matching `mergedPlanes` (`docs/PLAN_WASM_K20.md` §2.1). */
-function mergedChannelDescs(r, bytes, width, height, channels, depth, gray) {
+function mergedChannelDescs(r, bytes, width, height, channels, depth, gray, withAlpha = true) {
     if (r.p + 2 > bytes.length) return null;
     const comp = r.u16();
-    const n = Math.min(channels, gray ? 2 : 4);
+    const n = Math.min(channels, (gray ? 1 : 3) + (withAlpha ? 1 : 0));
     if (n <= 0) return null;
     const bpc = depth / 8, rowBytes = width * bpc;
     const descs = [];
@@ -717,11 +762,11 @@ function mergedChannelDescs(r, bytes, width, height, channels, depth, gray) {
  * The merged picture's channels at 8 bits (`{ 0, 1, 2, -1 }`, gray `{ 0, -1 }`) from `r` at the section's start, or null
  * when the file has none it can read; a damaged one throws (the caller drops it).
  */
-function mergedPlanes(r, bytes, width, height, channels, depth, gray) {
+function mergedPlanes(r, bytes, width, height, channels, depth, gray, withAlpha = true) {
     if (r.p + 2 > bytes.length) return null;
     const comp = r.u16();
     const planes = {};
-    const n = Math.min(channels, gray ? 2 : 4);
+    const n = Math.min(channels, (gray ? 1 : 3) + (withAlpha ? 1 : 0));
     if (comp === 1) {
         // the row lengths of every channel are there; only the first n channels' are read (their rows come first), and
         // a channel whose rows cannot unpack to the picture is not made (H1 S5)
@@ -768,8 +813,13 @@ async function decodePsd(input, inflate, stream, onHeader = null) {
     if (onHeader) onHeader({ width, height, depth, mode, channels });
     const gray = mode === 1;
     r.skip(r.u32());   // colour mode data
-    r.skip(r.u32());   // image resources
+    const resLen = r.u32();   // image resources: read for the names of the extra channels
+    r.need(resLen);
+    const named = namedExtraChannels(bytes, r.p, r.p + resLen);
+    r.skip(resLen);
     const notes = [];
+    /** @type {boolean | null} */
+    let mergedAlpha = null;
     const lmLen = r.u32();
     const lmEnd = r.p + lmLen;
     const records = [];
@@ -777,7 +827,10 @@ async function decodePsd(input, inflate, stream, onHeader = null) {
         const liLen = r.u32();
         const liEnd = r.p + liLen;
         if (liLen > 0) {
-            const count = Math.abs(r.i16());
+            const rawCount = r.i16();
+            // negative: the merged picture's first extra channel is its transparency (Photoshop's file format)
+            mergedAlpha = rawCount < 0;
+            const count = Math.abs(rawCount);
             for (let i = 0; i < count; i++) {
                 const L = { top: r.i32(), left: r.i32(), bottom: r.i32(), right: r.i32(), channels: [] };
                 const nch = r.u16();
@@ -877,9 +930,10 @@ async function decodePsd(input, inflate, stream, onHeader = null) {
     r.p = lmEnd;
     // the merged picture (the stream reads it after the layers, and only when none has pixels)
     let composite = null, mergedRefused = null;
+    const withAlpha = mergedHasAlpha(channels, gray, mergedAlpha, named);
     if (!stream) {
         try {
-            const ch = mergedPlanes(r, bytes, width, height, channels, depth, gray);
+            const ch = mergedPlanes(r, bytes, width, height, channels, depth, gray, withAlpha);
             if (ch) composite = interleave(ch, width, height, gray);
         } catch (err) { composite = null; if (err && err.refused) mergedRefused = err; }
     }
@@ -934,7 +988,7 @@ async function decodePsd(input, inflate, stream, onHeader = null) {
         r.p = lmEnd;
         let descs = null;
         const t0 = clock();
-        try { descs = mergedChannelDescs(r, bytes, width, height, channels, depth, gray); } catch (err) { descs = null; if (err && err.refused) mergedRefused = err; }
+        try { descs = mergedChannelDescs(r, bytes, width, height, channels, depth, gray, withAlpha); } catch (err) { descs = null; if (err && err.refused) mergedRefused = err; }
         stream.sp.channels += clock() - t0;
         if (descs) composite = await streamChannelDescs(stream, descs, width, height, depth, gray);
     }

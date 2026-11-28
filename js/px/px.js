@@ -12,11 +12,11 @@
  * anything that could have allocated, never keep one across `alloc` / `take`.
  */
 
-import { relightVogel } from "./kernels_js.js";
+import { relightVogel, aoDirections } from "./kernels_js.js";
 import { disparityRange } from "../inpaint_depth.js";
 import { paletteLut } from "../inpaint_tiff.js";
 
-export const PX_ABI = 46;
+export const PX_ABI = 47;
 
 // arithmetic, not `& -n`: sizes above 2 GB do not survive a 32-bit bitwise operator
 const roundUp = (n, to) => Math.ceil(n / to) * to;
@@ -713,6 +713,35 @@ export class Px {
                 }
             }
             this.exports.shadow_march_f64(pd, w, h, s, isSun, pt, nTaps, nSteps, zBias, row0, bandRows, po);
+            if (out && out.length >= n && row0 > 0) {
+                this._out(Uint8Array, po, nOut, out.subarray(row0 * w, (row0 + bandRows) * w));
+                return out;
+            }
+            return this._out(Uint8Array, po, nOut, out);
+        } finally { this._reset(a); }
+    }
+
+    /**
+     * Horizon-based ambient occlusion (relight phase 2, `horizon_ao`): u8 for rows row0.. (255 open); a full-size `out`
+     * takes them at row0 * w. The directions' table comes from kernels_js.js `aoDirections`, as the twin reads it.
+     * Returns `null` when the arguments lie outside the kernel's contract (the twin answers then).
+     */
+    horizonAo(depth, w, h, scale, radius, dirs, steps, row0 = 0, rows = h - row0, out = null) {
+        if (!(depth instanceof Uint16Array) || !Number.isInteger(w) || !Number.isInteger(h) || !(w > 0 && h > 0 && w < 0x40000000 && h < 0x40000000)) return null;
+        const n = w * h;
+        if (depth.length < n || !Number.isInteger(row0) || !Number.isInteger(rows) || row0 < 0 || rows <= 0 || row0 >= h) return null;
+        if (!(Number.isFinite(scale) && Number.isFinite(radius) && radius > 0)) return null;
+        const tab = aoDirections(dirs), nd = tab.length / 2;
+        const ns = Math.max(1, Math.min(32, Math.round(Number(steps)) || 12));
+        const bandRows = Math.min(rows, h - row0), nOut = w * bandRows;
+        if (out !== null && (!(out instanceof Uint8Array) || out.length < (out.length >= n && row0 > 0 ? (row0 + bandRows) * w : nOut))) return null;
+        const a = this.job;
+        try {
+            const pd = this._in(a, depth, n * 2);
+            const pt = a.take(nd * 16);
+            const po = a.take(nOut);
+            this.view(Float64Array, pt, nd * 2).set(tab);
+            this.exports.horizon_ao(pd, w, h, scale, radius, pt, nd, ns, row0, bandRows, po);
             if (out && out.length >= n && row0 > 0) {
                 this._out(Uint8Array, po, nOut, out.subarray(row0 * w, (row0 + bandRows) * w));
                 return out;

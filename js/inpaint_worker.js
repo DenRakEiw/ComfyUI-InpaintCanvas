@@ -67,7 +67,7 @@ import { liquifyStore } from "./inpaint_liquify.js";
 import { disparityRange } from "./inpaint_depth.js";
 import { rangeRowBookkeeping } from "./inpaint_weights.js";
 import { fuseTiles } from "./inpaint_edges.js";
-import { mipChain, mipChainBytes, clampExtend, compositeTile, matchPixels, psdPackRows, kernelsReady, setKernels, rustPx, kernelsInUse, releaseIfLarge, deflate, resampleBlock, liquifyBlock, poissonBlend, boxBlurs, heightNormals, shadowMarch, pxCalls, floodShape, recovered, pxSplit, pxJobStart, pxJobEnd, adoptRoutes, pxTimed, pxInstances, dropPx, pxSettled, pxLapAdd, PxOutOfMemory, rangeTilesDepth, rangeTilesRgba, guidedFar, route, pngPartLinesCap, pngPartDecode, pngPartFinish, tiffKernels, psdKernels } from "./px/kernels.js";
+import { mipChain, mipChainBytes, clampExtend, compositeTile, matchPixels, psdPackRows, kernelsReady, setKernels, rustPx, kernelsInUse, releaseIfLarge, deflate, resampleBlock, liquifyBlock, poissonBlend, boxBlurs, heightNormals, shadowMarch, horizonAo, pxCalls, floodShape, recovered, pxSplit, pxJobStart, pxJobEnd, adoptRoutes, pxTimed, pxInstances, dropPx, pxSettled, pxLapAdd, PxOutOfMemory, rangeTilesDepth, rangeTilesRgba, guidedFar, route, pngPartLinesCap, pngPartDecode, pngPartFinish, tiffKernels, psdKernels } from "./px/kernels.js";
 import { Px } from "./px/px.js";
 import { hash32, mul255 } from "./blend_modes.js";
 import { detailRatio } from "./inpaint_relight.js";
@@ -1911,6 +1911,15 @@ export function rangeSelectJob(msg) {
     };
 }
 
+/** The horizon AO map of a relight layer (phase 2): the depth map at the AO map's size in, u8 out (inpaint_relight.js computeRelightAo). */
+function relightAoJob(msg) {
+    const { depth, w, h, scale, radius, dirs, steps } = msg;
+    const depthArr = depth instanceof Uint16Array ? depth : new Uint16Array(depth);
+    const t0 = now();
+    const ao = horizonAo(depthArr, w, h, scale, radius, dirs, steps);
+    return { ao: ao.buffer, transfer: [ao.buffer], timing: { op: "relight_ao", w, h, kernel: now() - t0 } };
+}
+
 function relightNormalsJob(msg) {
     const { depth, w, h, scale, sigma } = msg;
     const depthArr = depth instanceof Uint16Array ? depth : new Uint16Array(depth);
@@ -1992,6 +2001,7 @@ async function run(msg) {
     if (msg.op === "px_probe") return pxProbe(msg);
     if (msg.op === "relight_normals") return relightNormalsJob(msg);
     if (msg.op === "relight_shadow") return relightShadowJob(msg);
+    if (msg.op === "relight_ao") return relightAoJob(msg);
     if (msg.op === "relight_ratio") return relightRatioJob(msg);
     if (msg.op === "range_select") return rangeSelectJob(msg);
     if (msg.op === "area_cells") return areaCellsJob(msg);

@@ -110,11 +110,20 @@ class VectorTests(unittest.TestCase):
         for v in V["elements"]:
             self.assertEqual(js(R.elements_core(v["boxes"])), js(v["out"]), v["boxes"])
 
+    def test_ming(self):
+        for v in V["ming"]:
+            with self.subTest(prompt=v["prompt"], boxes=v["boxes"]):
+                a = R.caption_ming(v["prompt"], v["boxes"], v["size"], text=v["kind"] == "text")
+                self.assertEqual(a["prompt"], v["out"]["prompt"])
+                self.assertEqual(js(a["rows"]), js(v["out"]["rows"]))
+                self.assertEqual(a["notes"], v["out"]["notes"])
+
     def test_counts(self):
         # a copy that lost its vectors would pass every loop above
         self.assertGreaterEqual(len(V["caption"]), 100)
         self.assertGreaterEqual(len(V["rows"]), 25)
         self.assertGreaterEqual(len(V["apply"]), 10)
+        self.assertGreaterEqual(len(V["ming"]), 8)
 
 
 class PythonOnlyTests(unittest.TestCase):
@@ -240,8 +249,8 @@ class RunTests(unittest.TestCase):
         names = nodes.InpaintCanvas.RETURN_NAMES
         self.assertEqual(names[:13], ("crop_image", "crop_mask", "image", "mask", "stitch_info", "crop_width", "crop_height", "prompt", "control_image", "denoise", "seed", "mode", "negative"))
         self.assertEqual(names[13:21], tuple(f"setting_{i}" for i in range(1, 9)))
-        self.assertEqual(names[21:], ("box_prompt", "elements"))
-        self.assertEqual(nodes.InpaintCanvas.RETURN_TYPES[21:], ("STRING", "ARRAY"))
+        self.assertEqual(names[21:], ("box_prompt", "elements", "ming_caption"))
+        self.assertEqual(nodes.InpaintCanvas.RETURN_TYPES[21:], ("STRING", "ARRAY", "STRING"))
         self.assertEqual(len(nodes.InpaintCanvas.OUTPUT_TOOLTIPS), len(names))
 
     def test_each_kind(self):
@@ -271,6 +280,43 @@ class RunTests(unittest.TestCase):
         self.assertIsNone(d["ui"])
         # the same rows as the writer gives for the measured boxes
         self.assertEqual(d["box_prompt"].split(" [{")[0] + " " + R.dumps(rows), d["box_prompt"])
+
+    def test_ming_caption(self):
+        # ming_caption: the same measured boxes as Ming Image's caption at the crop's size; Move and From left out
+        boxes = [
+            {"id": "lamp_1", "kind": "new", "rect": [420, 220, 500, 300], "desc": "a brass lamp"},
+            {"id": "vase_1", "kind": "keep", "rect": [360, 160, 400, 200], "src": [360, 160, 400, 200], "desc": "the vase"},
+            {"id": "sign_1", "kind": "new", "rect": [440, 320, 560, 380], "text": "OPEN", "desc": "red neon"},
+            {"id": "cat_1", "kind": "move", "rect": [500, 300, 560, 360], "src": [380, 180, 440, 240], "desc": "the cat"},
+        ]
+        d = self.run_node(self.state(boxes))
+        x, y, w, h = d["frame"]
+        cap = json.loads(d["ming_caption"])
+        self.assertEqual(cap["canvas_settings"]["aspect_ratio"], R.aspect_ming(d["crop_width"], d["crop_height"]))
+        self.assertEqual([l["description"] for l in cap["layers"]], ["make it night", "a brass lamp", "the vase", 'Text layer reading "OPEN". red neon'])
+        self.assertEqual(cap["layers"][1]["coordinates"], R.coords_ming([(420 - x) / w, (220 - y) / h, (500 - x) / w, (300 - y) / h]))
+        self.assertEqual(cap["layers"][2]["coordinates"], R.coords_ming([(360 - x) / w, (160 - y) / h, (400 - x) / w, (200 - y) / h]))
+        # nothing reads ming_caption here: the notes are FLUX 3's (none), not Ming's
+        self.assertEqual(self.notes(d), [])
+        # with only ming_caption wired, Ming's notes are the run's
+        prompt = {"7": {"class_type": "InpaintCanvas", "inputs": {"canvas_state": json.dumps(self.state(boxes))}},
+                  "9": {"class_type": "CLIPTextEncode", "inputs": {"text": ["7", 23]}}}
+        out = nodes.InpaintCanvas().run(padding=56, target_size=512, feather=0, multiple_of=64, prompt=prompt, unique_id="7")
+        self.assertEqual(out["ui"]["inpaint_boxes"], ["Box cat_1 (Move) was not sent: Ming Image places New and Text boxes and Keep boxes only."])
+        # the switch off: the plain prompt
+        d = self.run_node(self.state(boxes, gen={"boxes": False}))
+        self.assertEqual(d["ming_caption"], "make it night")
+        # only boxes Ming cannot place: the plain prompt
+        d = self.run_node(self.state([boxes[3]]))
+        self.assertEqual(d["ming_caption"], "make it night")
+        # no box, a selection: the selection as one New box with the prompt as its description
+        d = self.run_node(self.state())
+        cap = json.loads(d["ming_caption"])
+        self.assertEqual([l["description"] for l in cap["layers"]], ["make it night", "make it night"])
+        # the writer failing never fails the run
+        with mock.patch.object(R, "caption_ming", side_effect=RuntimeError("boom")):
+            d = self.run_node(self.state(boxes))
+        self.assertEqual(d["ming_caption"], "make it night")
 
     def test_original_shifts_the_references(self):
         box = {"id": "dog_1", "kind": "from", "rect": [400, 300, 500, 400], "ref": 0, "desc": "the dog"}
